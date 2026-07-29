@@ -9,6 +9,13 @@ export class StorageService {
   public strategy: ICoreStorageStrategy | null = null;
   private dbPath: string = '';
   private projectBaseDir: string = process.cwd();
+  /**
+   * Scopes DDL exports/snapshots/comparisons to the active project so that two
+   * projects with same-named environments/databases (e.g. both having a "DEV"
+   * env pointing to a database named "preflow_41") never collide in the shared
+   * SQLite vault. Empty string means "no project scoping" (legacy/CLI usage).
+   */
+  private activeProjectId: string = '';
 
   async initialize(strategy: ICoreStorageStrategy, dbPath: string, projectBaseDir?: string) {
     if (this.strategy && this.dbPath === dbPath) return;
@@ -55,6 +62,14 @@ export class StorageService {
     if (this.strategy) {
       this.strategy.setActiveProject(name);
     }
+  }
+
+  public setActiveProjectId(projectId: string) {
+    this.activeProjectId = projectId || '';
+  }
+
+  public getActiveProjectId() {
+    return this.activeProjectId;
   }
 
   private ensureStrategy() {
@@ -109,7 +124,8 @@ export class StorageService {
     ddlCollation?: string
   ) {
     return this.ensureStrategy().saveDdlExport({
-      id: `${environment}_${databaseType}_${databaseName}_${exportType}_${exportName}`.replace(/[^a-zA-Z0-9_]/g, '_').toLowerCase(),
+      id: `${this.activeProjectId}_${environment}_${databaseType}_${databaseName}_${exportType}_${exportName}`.replace(/[^a-zA-Z0-9_]/g, '_').toLowerCase(),
+      project_id: this.activeProjectId,
       environment,
       database_name: databaseName,
       database_type: databaseType,
@@ -153,16 +169,16 @@ export class StorageService {
     );
   }
 
-  async deleteDDL(environment: string, databaseName: string, exportType: string, exportName: string) {
-    return this.ensureStrategy().deleteDdlExport(environment, databaseName, exportType, exportName);
+  async deleteDDL(environment: string, databaseName: string, exportType: string, exportName: string, databaseType: string = 'mysql') {
+    return this.ensureStrategy().deleteDdlExport(environment, databaseName, exportType, exportName, databaseType, this.activeProjectId);
   }
 
   async getDDL(environment: string, database: string, type: string, name: string, databaseType: string = 'mysql') {
-    const rows = await this.ensureStrategy().getDdlExports(environment, database, type, 1, databaseType, name);
+    const rows = await this.ensureStrategy().getDdlExports(environment, database, type, 1, databaseType, name, this.activeProjectId);
     return rows[0] ? rows[0].ddl_content : null;
   }
   async getDDLObjects(environment: string, database: string, type: string, databaseType: string = 'mysql') {
-    const rows = await this.ensureStrategy().getDdlExports(environment, database, type, undefined, databaseType);
+    const rows = await this.ensureStrategy().getDdlExports(environment, database, type, undefined, databaseType, undefined, this.activeProjectId);
     return rows.map((r: any) => ({
       name: r.export_name,
       content: r.ddl_content,
@@ -181,23 +197,23 @@ export class StorageService {
     let sql = `
       SELECT export_type as type, export_name as name, ddl_content as content, exported_at as updated_at
       FROM ddl_exports
-      WHERE environment = ? AND database_name = ? AND database_type = ?
+      WHERE environment = ? AND database_name = ? AND database_type = ? AND project_id = ?
       AND (export_name LIKE ? OR ddl_content LIKE ?)
     `;
     const likeQuery = `%${query}%`;
-    let rows = await this.ensureStrategy().queryRaw(sql, [environment, database, databaseType, likeQuery, likeQuery]);
+    let rows = await this.ensureStrategy().queryRaw(sql, [environment, database, databaseType, this.activeProjectId, likeQuery, likeQuery]);
     // Simplistic return, omitting RegExp filter for brevity.
     return rows;
   }
 
   async getEnvironments() {
-    const rows = await this.ensureStrategy().queryRaw('SELECT DISTINCT environment FROM ddl_exports ORDER BY environment ASC');
+    const rows = await this.ensureStrategy().queryRaw('SELECT DISTINCT environment FROM ddl_exports WHERE project_id = ? ORDER BY environment ASC', [this.activeProjectId]);
     return rows.map((r: any) => r.environment);
   }
 
   async getDatabases(environment: string, databaseType?: string) {
-    let sql = 'SELECT DISTINCT database_name as name, database_type FROM ddl_exports WHERE LOWER(environment) = LOWER(?)';
-    const params = [environment];
+    let sql = 'SELECT DISTINCT database_name as name, database_type FROM ddl_exports WHERE LOWER(environment) = LOWER(?) AND project_id = ?';
+    const params: any[] = [environment, this.activeProjectId];
     if (databaseType) {
       sql += ' AND LOWER(database_type) = LOWER(?)';
       params.push(databaseType);
@@ -210,7 +226,8 @@ export class StorageService {
 
   async saveSnapshot(environment: string, databaseName: string, ddlType: string, ddlName: string, ddlContent: string, hash: string, databaseType: string = 'mysql') {
     return this.ensureStrategy().saveSnapshot({
-      id: `${environment}_${databaseType}_${databaseName}_${ddlType}_${ddlName}_${hash}`.replace(/[^a-zA-Z0-9_]/g, ''),
+      id: `${this.activeProjectId}_${environment}_${databaseType}_${databaseName}_${ddlType}_${ddlName}_${hash}`.replace(/[^a-zA-Z0-9_]/g, ''),
+      project_id: this.activeProjectId,
       environment,
       database_name: databaseName,
       database_type: databaseType,
@@ -225,8 +242,8 @@ export class StorageService {
     // We wrapped getSnapshot, but the original returned a list of history.
     // Assuming strategy provides `queryRaw` for backwards compatibility.
     return this.ensureStrategy().queryRaw(
-      'SELECT hash, created_at, ddl_content FROM ddl_snapshots WHERE environment = ? AND database_name = ? AND ddl_type = ? AND ddl_name = ? ORDER BY created_at DESC',
-      [environment, databaseName, type, name]
+      'SELECT hash, created_at, ddl_content FROM ddl_snapshots WHERE environment = ? AND database_name = ? AND ddl_type = ? AND ddl_name = ? AND project_id = ? ORDER BY created_at DESC',
+      [environment, databaseName, type, name, this.activeProjectId]
     );
   }
 
@@ -262,7 +279,8 @@ export class StorageService {
 
     const processedAlters = Array.isArray(alters) ? JSON.stringify(alters) : alters;
     return this.ensureStrategy().saveComparison({
-      id: `${src}_${dest}_${dbType}_${db}_${type}_${name}`.replace(/[^a-zA-Z0-9_]/g, ''),
+      id: `${this.activeProjectId}_${src}_${dest}_${dbType}_${db}_${type}_${name}`.replace(/[^a-zA-Z0-9_]/g, ''),
+      project_id: this.activeProjectId,
       source_env: src,
       target_env: dest,
       database_name: db,
@@ -274,8 +292,8 @@ export class StorageService {
     });
   }
 
-  async getComparisons(srcEnv: string, destEnv: string, database: string, type: string) {
-    return this.ensureStrategy().getComparisons(srcEnv, destEnv, database, type);
+  async getComparisons(srcEnv: string, destEnv: string, database: string, type: string, databaseType?: string) {
+    return this.ensureStrategy().getComparisons(srcEnv, destEnv, database, type, databaseType, this.activeProjectId);
   }
 
   async getLatestComparisons(limit: number = 50) {

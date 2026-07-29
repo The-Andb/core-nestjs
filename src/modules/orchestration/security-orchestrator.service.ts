@@ -184,6 +184,27 @@ export class SecurityOrchestrator {
     }
   }
 
+  async detectSchemas(payload: any) {
+    const connection = payload.connection || payload;
+    let driver: any;
+    try {
+      driver = await this.getDriverFromConnection(connection);
+      await driver.connect();
+      const intro = driver.getIntrospectionService();
+      let list: string[] = [];
+      if (intro && typeof intro.listSchemas === 'function') {
+        list = await intro.listSchemas();
+      }
+      return { success: true, schemas: list };
+    } catch (e: any) {
+      return { success: false, error: e.message };
+    } finally {
+      if (driver) {
+        await driver.disconnect();
+      }
+    }
+  }
+
   public async getDriverFromConnection(connection: any) {
     const { type, config } = ConnectionUtil.resolve(connection);
     return await this.driverFactory.create(type, config);

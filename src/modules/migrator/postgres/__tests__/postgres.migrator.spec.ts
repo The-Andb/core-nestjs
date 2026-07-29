@@ -124,15 +124,30 @@ describe('PostgresMigrator', () => {
       expect(sqls).toEqual(['DROP VIEW IF EXISTS "v_old" CASCADE;']);
     });
     
-    it('should handle TRIGGER drop logic', () => {
+    it('should handle TRIGGER drop logic — no tableName gives placeholder', () => {
       const diff: IObjectDiff = {
         type: 'TRIGGER',
         name: 't1',
         operation: 'DROP',
+        // tableName intentionally absent — should produce a safe placeholder, not silently wrong SQL
       };
 
       const sqls = migrator.generateObjectSQL(diff);
-      expect(sqls[0]).toBe('DROP TRIGGER IF EXISTS "t1" ON "unknown_table_fallback" CASCADE;');
+      // No longer uses "unknown_table_fallback" — uses a SQL comment placeholder instead
+      expect(sqls[0]).toContain('DROP TRIGGER IF EXISTS "t1" ON');
+      expect(sqls[0]).not.toContain('unknown_table_fallback');
+    });
+
+    it('should handle TRIGGER drop logic — with tableName produces valid SQL', () => {
+      const diff: IObjectDiff = {
+        type: 'TRIGGER',
+        name: 'after_update_collection',
+        operation: 'DROP',
+        tableName: 'collection_items',
+      };
+
+      const sqls = migrator.generateObjectSQL(diff);
+      expect(sqls[0]).toBe('DROP TRIGGER IF EXISTS "after_update_collection" ON "collection_items" CASCADE;');
     });
   });
 });

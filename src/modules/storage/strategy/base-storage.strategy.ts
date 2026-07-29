@@ -18,7 +18,10 @@ import {
   MigrationHistoryEntity
 } from '../entities/core';
 
+const { getLogger } = require('andb-logger');
+
 export abstract class BaseStorageStrategy implements ICoreStorageStrategy {
+  protected readonly logger = getLogger({ logName: 'BaseStorageStrategy' });
   protected dataSource: DataSource | null = null;
   protected dbPath: string = '';
   protected projectBaseDir: string = process.cwd();
@@ -50,7 +53,65 @@ export abstract class BaseStorageStrategy implements ICoreStorageStrategy {
         const BetterSqlite3 = require('better-sqlite3');
         const Database = BetterSqlite3.default || BetterSqlite3;
         const tempDb = new Database(dbPath);
-        
+
+        // 0. Drop malformed nameless/unnamed columns left behind by prior failed
+        // ALTER TABLE runs (SQLite can end up with a raw type token like `TEXT`
+        // as a column "name" when a migration was interrupted). TypeORM's
+        // synchronize() rebuilds the whole table via a temp table + INSERT SELECT
+        // when altering columns, and a malformed column breaks that rebuild for
+        // every table, not just the one being altered — so this must run first.
+        try {
+          const allTables = tempDb.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").all();
+          for (const t of allTables) {
+            const cols = tempDb.prepare(`PRAGMA table_info("${t.name}")`).all();
+            for (const col of cols) {
+              // A healthy column name is a valid identifier; a raw SQL type token
+              // leaking through (TEXT, INTEGER, "object Object", etc.) is not.
+              const isMalformed = !col.name || /^(TEXT|INTEGER|REAL|BLOB|NUMERIC)$/i.test(col.name) || col.name.includes('object Object');
+              if (isMalformed) {
+                console.warn(`⚠️ [Pre-Init Healing] Dropping malformed column "${col.name}" from table "${t.name}"`);
+                try {
+                  tempDb.prepare(`ALTER TABLE "${t.name}" DROP COLUMN "${col.name}"`).run();
+                } catch (dropErr: any) {
+                  console.error(`[Pre-Init Healing] Failed to drop malformed column from "${t.name}":`, dropErr.message);
+                }
+              }
+            }
+          }
+        } catch (scanErr: any) {
+          console.warn('⚠️ [Pre-Init Healing] Malformed column scan skipped:', scanErr.message);
+        }
+
+        // 0b. Drop stale UNIQUE indexes that predate the project_id column.
+        // TypeORM's synchronize() adds the new @Unique(['project_id', ...]) constraint
+        // as a SECOND index but never drops the old one (environment, database_name, ...)
+        // without project_id — the two coexist and the OLD narrower constraint still
+        // rejects inserts that only collide once project_id is added to the key,
+        // causing "UNIQUE constraint failed" on every subsequent export/comparison
+        // for any environment/database name shared across projects.
+        try {
+          const tablesToCheck = ['ddl_exports', 'comparisons'];
+          for (const tableName of tablesToCheck) {
+            const indexes = tempDb.prepare(`PRAGMA index_list("${tableName}")`).all();
+            for (const idx of indexes) {
+              if (!idx.unique || !idx.name || idx.origin === 'pk') continue;
+              const idxCols = tempDb.prepare(`PRAGMA index_info("${idx.name}")`).all();
+              const colNames = idxCols.map((c: any) => c.name);
+              const isStaleUniqueIndex = colNames.length > 0 && !colNames.includes('project_id');
+              if (isStaleUniqueIndex) {
+                console.warn(`⚠️ [Pre-Init Healing] Dropping stale UNIQUE index "${idx.name}" on "${tableName}" (predates project_id)`);
+                try {
+                  tempDb.prepare(`DROP INDEX "${idx.name}"`).run();
+                } catch (dropErr: any) {
+                  console.error(`[Pre-Init Healing] Failed to drop stale index "${idx.name}":`, dropErr.message);
+                }
+              }
+            }
+          }
+        } catch (idxErr: any) {
+          console.warn('⚠️ [Pre-Init Healing] Stale index scan skipped:', idxErr.message);
+        }
+
         // 1. Check if ddl_exports exists and has legacy columns or missing columns
         const tables = tempDb.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='ddl_exports'").all();
         if (tables.length > 0) {
@@ -104,7 +165,44 @@ export abstract class BaseStorageStrategy implements ICoreStorageStrategy {
 
     await this.dataSource.initialize();
     await this.healMalformedColumns();
+    await this.healStaleUniqueIndexes();
     await this.runDataMigrations();
+  }
+
+  /**
+   * TypeORM's synchronize() can recreate a legacy UNIQUE index (predating the
+   * project_id column) on every boot even after it's been dropped pre-init —
+   * it manages the composite @Unique constraint as a separate named index from
+   * the SQLite-autogenerated unique index backing it, and on SQLite it doesn't
+   * reliably recognize the old narrower index as "already satisfied" by the
+   * new one. Two UNIQUE indexes end up coexisting, and the older (narrower)
+   * one rejects inserts that only collide once project_id is part of the key.
+   * Must run AFTER synchronize(), since that's what recreates the stale index.
+   */
+  private async healStaleUniqueIndexes(): Promise<void> {
+    if (!this.dataSource) return;
+    const tablesToCheck = ['ddl_exports', 'comparisons'];
+    try {
+      for (const tableName of tablesToCheck) {
+        const indexes = await this.dataSource.query(`PRAGMA index_list("${tableName}")`);
+        for (const idx of indexes) {
+          if (!idx.unique || !idx.name || idx.origin === 'pk' || idx.name.startsWith('sqlite_autoindex')) continue;
+          const idxCols = await this.dataSource.query(`PRAGMA index_info("${idx.name}")`);
+          const colNames = idxCols.map((c: any) => c.name);
+          const isStaleUniqueIndex = colNames.length > 0 && !colNames.includes('project_id');
+          if (isStaleUniqueIndex) {
+            console.warn(`⚠️ [Post-Sync Healing] Dropping stale UNIQUE index "${idx.name}" on "${tableName}" (predates project_id)`);
+            try {
+              await this.dataSource.query(`DROP INDEX "${idx.name}"`);
+            } catch (dropErr: any) {
+              console.error(`[Post-Sync Healing] Failed to drop stale index "${idx.name}":`, dropErr.message);
+            }
+          }
+        }
+      }
+    } catch (e: any) {
+      console.warn('⚠️ [Post-Sync Healing] Stale index scan skipped:', e.message);
+    }
   }
 
   private async healMalformedColumns(): Promise<void> {
@@ -217,8 +315,32 @@ export abstract class BaseStorageStrategy implements ICoreStorageStrategy {
       // Vault Database Type Isolation Migration
       await this.migrateLegacyVaultStructure();
 
+      // Project Isolation Migration: wipe pre-project-scoping cache rows once.
+      // These rows predate the project_id column and can't be reliably attributed
+      // to any single project, so instead of guessing we let the app re-export
+      // naturally (see cross-project DDL leak bug: same-named DBs across projects
+      // collided on (environment, database_name, ...) before project_id existed).
+      await this.migrateProjectIsolation();
+
     } catch (e: any) {
       console.error('[BaseStorageStrategy] Data Migration Failed:', e.message);
+    }
+  }
+
+  private async migrateProjectIsolation(): Promise<void> {
+    if (!this.dataSource) return;
+    try {
+      const already = await this.getMetadata('project_isolation_v1');
+      if (already === 'done') return;
+
+      await this.dataSource.query(`DELETE FROM ddl_exports WHERE project_id IS NULL OR project_id = ''`);
+      await this.dataSource.query(`DELETE FROM ddl_snapshots WHERE project_id IS NULL OR project_id = ''`);
+      await this.dataSource.query(`DELETE FROM comparisons WHERE project_id IS NULL OR project_id = ''`);
+
+      await this.setMetadata('project_isolation_v1', 'done');
+      console.log('[BaseStorageStrategy] Project isolation migration complete: wiped pre-scoping cache rows.');
+    } catch (e: any) {
+      console.error('[BaseStorageStrategy] Project isolation migration failed:', e.message);
     }
   }
 
@@ -407,26 +529,11 @@ export abstract class BaseStorageStrategy implements ICoreStorageStrategy {
         this._logDebug(`[Andb-Core] [_readSqlFile] Project-scoped path found! Reading content.`);
         return fs.readFileSync(projectScopedPath, 'utf8');
       }
-      // Also try scanning all subdirs of projects/ and match by content-hash or name
-      // (handles display-name vs directory-name mismatch like "Flo AI" → "flo_ai")
-      const projectsRoot = path.join(this.projectBaseDir, 'projects');
-      this._logDebug(`[Andb-Core] [_readSqlFile] Checking projectsRoot: "${projectsRoot}"`);
-      if (fs.existsSync(projectsRoot)) {
-        try {
-          const subdirs = fs.readdirSync(projectsRoot);
-          for (const subdir of subdirs) {
-            if (subdir === this.activeProjectName) continue; // already tried
-            const candidate = path.join(projectsRoot, subdir, relativePath);
-            this._logDebug(`[Andb-Core] [_readSqlFile] Checking project subdir candidate: "${candidate}"`);
-            if (fs.existsSync(candidate)) {
-              this._logDebug(`[Andb-Core] [_readSqlFile] Subdir candidate found! Reading content.`);
-              return fs.readFileSync(candidate, 'utf8');
-            }
-          }
-        } catch (e: any) {
-          this._logDebug(`[Andb-Core] [_readSqlFile] Error listing projectsRoot: ${e.message}`);
-        }
-      }
+      // NOTE: we deliberately do NOT scan sibling directories under projects/ here.
+      // A prior version matched by relativePath alone across every other project folder,
+      // which could silently return another project's DDL for the same env/db/type/name
+      // (e.g. two projects both exporting a "users" table). Cross-project lookups must
+      // stay explicit (Step 3 below), not a blind directory scan.
     }
 
     // 2. Absolute Path Rescue (Fallback if serialized path was absolute)
@@ -490,7 +597,11 @@ export abstract class BaseStorageStrategy implements ICoreStorageStrategy {
     if (env && dbName && extType && fileName) {
       // Step C: Generate a list of candidate relative paths relative to activeProject root or projectBaseDir
       const candidates: string[] = [];
-      const engines = engine ? [engine, 'mysql', 'postgres', 'sqlite', 'oracle', 'mssql'] : ['mysql', 'postgres', 'sqlite', 'oracle', 'mssql'];
+      // Only guess an engine when the original path didn't encode one (pre-multi-engine
+      // legacy format, which was always mysql). If the path DID encode an engine, trust
+      // it exclusively — guessing across engines risks reading another engine's DDL for
+      // a same-named table/env and silently showing the wrong schema state.
+      const engines = engine ? [engine] : ['mysql'];
 
       for (const eng of engines) {
         // Modern scoped
@@ -554,7 +665,10 @@ export abstract class BaseStorageStrategy implements ICoreStorageStrategy {
       }
     }
 
-    this._logDebug(`[Andb-Core] [_readSqlFile] FAILED to load content for "${relativePath}" (No matching file found)`);
+    // Always surfaced (not gated behind ANDB_DEBUG): the caller (getDdlExports) will
+    // silently keep an empty ddl_content when this happens, which looks like "the export
+    // is empty" to the user rather than "the file backing this export went missing."
+    this.logger.warn(`[_readSqlFile] No file found for stored path "${relativePath}" (projectBaseDir="${this.projectBaseDir}", activeProjectName="${this.activeProjectName}"). DDL content for this export will read as empty.`);
     return '';
   }
 
@@ -672,18 +786,19 @@ export abstract class BaseStorageStrategy implements ICoreStorageStrategy {
     }
 
     await this.ds.getRepository(DdlExportEntity).upsert(
-      { ...exportData, updated_at: new Date() } as any,
-      ['environment', 'database_name', 'export_type', 'export_name', 'database_type']
+      { ...exportData, project_id: exportData.project_id || '', updated_at: new Date() } as any,
+      ['project_id', 'environment', 'database_name', 'export_type', 'export_name', 'database_type']
     );
   }
 
-  async getDdlExports(env: string, dbName: string, type?: string, limit?: number, databaseType?: string, exportName?: string): Promise<DdlExport[]> {
+  async getDdlExports(env: string, dbName: string, type?: string, limit?: number, databaseType?: string, exportName?: string, projectId?: string): Promise<DdlExport[]> {
     const query = this.ds.getRepository(DdlExportEntity).createQueryBuilder('e');
-    
+
     // Case-insensitive query matching to guarantee robust loads for legacy/restored database casing
     query.where('LOWER(e.environment) = LOWER(:env)', { env })
-         .andWhere('LOWER(e.database_name) = LOWER(:dbName)', { dbName });
-         
+         .andWhere('LOWER(e.database_name) = LOWER(:dbName)', { dbName })
+         .andWhere('e.project_id = :projectId', { projectId: projectId || '' });
+
     if (type) {
       query.andWhere('LOWER(e.export_type) = LOWER(:type)', { type });
     }
@@ -693,9 +808,9 @@ export abstract class BaseStorageStrategy implements ICoreStorageStrategy {
     if (exportName) {
       query.andWhere('LOWER(e.export_name) = LOWER(:exportName)', { exportName });
     }
-    
+
     query.orderBy('e.exported_at', 'DESC');
-    
+
     if (limit) {
       query.take(limit);
     }
@@ -710,6 +825,7 @@ export abstract class BaseStorageStrategy implements ICoreStorageStrategy {
     }
     return results.map(r => ({
       id: r.id,
+      project_id: r.project_id,
       environment: r.environment,
       database_name: r.database_name,
       export_type: r.export_type,
@@ -721,7 +837,7 @@ export abstract class BaseStorageStrategy implements ICoreStorageStrategy {
     }));
   }
 
-  async deleteDdlExport(env: string, dbName: string, type: string, name: string, databaseType: string = 'mysql'): Promise<void> {
+  async deleteDdlExport(env: string, dbName: string, type: string, name: string, databaseType: string = 'mysql', projectId?: string): Promise<void> {
     await this.ds.getRepository(DdlExportEntity).createQueryBuilder()
       .delete()
       .where('LOWER(environment) = LOWER(:env)', { env })
@@ -729,6 +845,7 @@ export abstract class BaseStorageStrategy implements ICoreStorageStrategy {
       .andWhere('LOWER(export_type) = LOWER(:type)', { type })
       .andWhere('LOWER(export_name) = LOWER(:name)', { name })
       .andWhere('LOWER(database_type) = LOWER(:databaseType)', { databaseType })
+      .andWhere('project_id = :projectId', { projectId: projectId || '' })
       .execute();
   }
 
@@ -747,9 +864,9 @@ export abstract class BaseStorageStrategy implements ICoreStorageStrategy {
     await this.ds.getRepository(DdlSnapshotEntity).save({ ...snapshot, created_at: new Date() } as any);
   }
 
-  async getSnapshot(env: string, dbName: string, type: string, name: string, databaseType: string = 'mysql'): Promise<DdlSnapshot | null> {
+  async getSnapshot(env: string, dbName: string, type: string, name: string, databaseType: string = 'mysql', projectId?: string): Promise<DdlSnapshot | null> {
     const snap = await this.ds.getRepository(DdlSnapshotEntity).findOne({
-      where: { environment: env, database_name: dbName, ddl_type: type, ddl_name: name, database_type: databaseType },
+      where: { environment: env, database_name: dbName, ddl_type: type, ddl_name: name, database_type: databaseType, project_id: projectId || '' },
       order: { created_at: 'DESC' }
     });
     if (snap && (snap as any).file_path) {
@@ -841,8 +958,8 @@ export abstract class BaseStorageStrategy implements ICoreStorageStrategy {
     }
 
     await this.ds.getRepository(ComparisonEntity).upsert(
-      { ...comparison, compared_at: new Date() } as any,
-      ['source_env', 'target_env', 'database_name', 'ddl_type', 'ddl_name', 'database_type']
+      { ...comparison, project_id: comparison.project_id || '', compared_at: new Date() } as any,
+      ['project_id', 'source_env', 'target_env', 'database_name', 'ddl_type', 'ddl_name', 'database_type']
     );
   }
 
@@ -881,8 +998,8 @@ export abstract class BaseStorageStrategy implements ICoreStorageStrategy {
     }
   }
 
-  async getComparisons(srcEnv: string, destEnv: string, dbName: string, type?: string, databaseType: string = 'mysql'): Promise<ComparisonResult[]> {
-    const where: any = { source_env: srcEnv, target_env: destEnv, database_name: dbName, database_type: databaseType };
+  async getComparisons(srcEnv: string, destEnv: string, dbName: string, type?: string, databaseType: string = 'mysql', projectId?: string): Promise<ComparisonResult[]> {
+    const where: any = { source_env: srcEnv, target_env: destEnv, database_name: dbName, database_type: databaseType, project_id: projectId || '' };
     if (type && type !== 'ALL') where.ddl_type = type;
     const results = await this.ds.getRepository(ComparisonEntity).find({
       where,

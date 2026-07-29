@@ -1,9 +1,10 @@
 import { Entity, PrimaryColumn, Column, CreateDateColumn, Unique } from 'typeorm';
 
 @Entity('comparisons')
-@Unique(['source_env', 'target_env', 'database_name', 'ddl_type', 'ddl_name', 'database_type'])
+@Unique(['project_id', 'source_env', 'target_env', 'database_name', 'ddl_type', 'ddl_name', 'database_type'])
 export class ComparisonEntity {
   @PrimaryColumn('text') id!: string;
+  @Column('text', { nullable: true, default: '' }) project_id!: string;
   @Column('text', { default: '' }) source_env!: string;
   @Column('text', { default: '' }) target_env!: string;
   @Column('text') database_name!: string;

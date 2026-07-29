@@ -217,8 +217,25 @@ export class Container {
     const destIntro = destDriver.getIntrospectionService();
     const migrator = destDriver.getMigrator();
 
-    const expectedTables = await srcIntro.listTables('default');
+    const allExpectedTables = await srcIntro.listTables('default');
     const actualTables = await destIntro.listTables('default');
+
+    // Every table in schema_template.ts is now owned by a TypeORM entity
+    // (DdlExportEntity, ComparisonEntity, DdlSnapshotEntity, ProjectEntity, etc.)
+    // and kept in sync by `synchronize: true` in BaseStorageStrategy.initialize().
+    // Running this AST-diff-based dogfood migration on top of that causes the two
+    // mechanisms to fight over the same tables — most visibly, it repeatedly
+    // DROP+CREATEs the UNIQUE index on ddl_exports/comparisons under a new random
+    // name every boot (semantically identical, but the name mismatch makes the
+    // comparator see it as "changed" every time), corrupting exports mid-run.
+    // Skip every TypeORM-managed table; only tables outside that ownership would
+    // still go through this legacy AST-based path.
+    const typeormManagedTables = new Set([
+      'ddl_exports', 'ddl_snapshots', 'comparisons', 'migration_history',
+      'metadata', 'projects', 'project_environments', 'project_settings',
+      'user_settings', 'cli_settings'
+    ]);
+    const expectedTables = allExpectedTables.filter(t => !typeormManagedTables.has(t.toLowerCase()));
 
     const changes: MigrationChange[] = [];
 

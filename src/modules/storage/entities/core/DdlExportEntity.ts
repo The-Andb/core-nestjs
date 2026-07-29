@@ -1,9 +1,10 @@
 import { Entity, PrimaryColumn, Column, CreateDateColumn, Unique } from 'typeorm';
 
 @Entity('ddl_exports')
-@Unique(['environment', 'database_name', 'export_type', 'export_name', 'database_type'])
+@Unique(['project_id', 'environment', 'database_name', 'export_type', 'export_name', 'database_type'])
 export class DdlExportEntity {
   @PrimaryColumn('text') id!: string;
+  @Column('text', { nullable: true, default: '' }) project_id!: string;
   @Column('text') environment!: string;
   @Column('text') database_name!: string;
   @Column('text', { default: 'mysql' }) database_type!: string;

@@ -37,7 +37,8 @@ export class PostgresDriver implements IDatabaseDriver {
         user: this.config.user,
         password: this.config.password || '',
         database: this.config.database,
-        stream: stream
+        stream: stream,
+        ssl: this.resolveSslConfig()
       });
 
       await this.client.connect();
@@ -50,6 +51,24 @@ export class PostgresDriver implements IDatabaseDriver {
       }
       throw err;
     }
+  }
+
+  /**
+   * Most managed Postgres (RDS/Aurora, Supabase, etc.) enforce SSL (rds.force_ssl)
+   * and reject plaintext connections with "no pg_hba.conf entry ... no encryption".
+   * Default to SSL on for non-local hosts unless the config explicitly disables it.
+   */
+  private resolveSslConfig(): { rejectUnauthorized: boolean } | false {
+    if (this.config.ssl === false) return false;
+    if (this.config.ssl === true || this.config.ssl) {
+      return { rejectUnauthorized: this.config.sslRejectUnauthorized ?? false };
+    }
+
+    const host = this.config.host || '';
+    const isLocal = host === 'localhost' || host === '127.0.0.1' || host === '::1';
+    if (isLocal) return false;
+
+    return { rejectUnauthorized: this.config.sslRejectUnauthorized ?? false };
   }
 
   async disconnect(): Promise<void> {
@@ -71,7 +90,11 @@ export class PostgresDriver implements IDatabaseDriver {
 
   getIntrospectionService(): IIntrospectionService {
     if (!this.introspectionService) {
-      this.introspectionService = new PostgresIntrospectionService(this, this.parser);
+      const service = new PostgresIntrospectionService(this, this.parser);
+      if (this.config.schema) {
+        service.setSchema(this.config.schema);
+      }
+      this.introspectionService = service;
     }
     return this.introspectionService;
   }

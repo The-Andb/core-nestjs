@@ -14,10 +14,16 @@ export class PostgresMigrator {
     // But for TRIGGER, we usually drop and recreate.
     if (type.toUpperCase() === 'TRIGGER') {
       if (operation === 'DROP' || operation === 'REPLACE') {
-        statements.push(`DROP TRIGGER IF EXISTS "${name}" ON "unknown_table_fallback" CASCADE;`); // Note: We might need table name for proper drop trigger in PG
+        // Use the real table name (threaded from compareTriggers via IObjectDiff.tableName)
+        const onTable = diff.tableName
+          ? `"${diff.tableName}"`
+          : '/* TABLE_NAME_REQUIRED — set IObjectDiff.tableName */';
+        statements.push(`DROP TRIGGER IF EXISTS "${name}" ON ${onTable} CASCADE;`);
       }
       if ((operation === 'CREATE' || operation === 'REPLACE') && definition) {
-        statements.push(definition.endsWith(';') ? definition : definition + ';');
+        // If requiresManualReview, the definition is already a scaffold with comments
+        const sql = definition.endsWith(';') ? definition : definition + ';';
+        statements.push(sql);
       }
       return statements;
     }

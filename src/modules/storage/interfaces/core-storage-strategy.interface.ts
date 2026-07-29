@@ -44,17 +44,17 @@ export interface ICoreStorageStrategy {
 
   // --- Exports ---
   saveDdlExport(exportData: DdlExport): Promise<void>;
-  getDdlExports(env: string, dbName: string, type?: string, limit?: number, databaseType?: string, exportName?: string): Promise<DdlExport[]>;
-  deleteDdlExport(env: string, dbName: string, type: string, name: string): Promise<void>;
+  getDdlExports(env: string, dbName: string, type?: string, limit?: number, databaseType?: string, exportName?: string, projectId?: string): Promise<DdlExport[]>;
+  deleteDdlExport(env: string, dbName: string, type: string, name: string, databaseType?: string, projectId?: string): Promise<void>;
 
   // --- Snapshots ---
   saveSnapshot(snapshot: DdlSnapshot): Promise<void>;
-  getSnapshot(env: string, dbName: string, type: string, name: string): Promise<DdlSnapshot | null>;
+  getSnapshot(env: string, dbName: string, type: string, name: string, databaseType?: string, projectId?: string): Promise<DdlSnapshot | null>;
   getAllSnapshots(limit?: number): Promise<DdlSnapshot[]>;
 
   // --- Comparisons ---
   saveComparison(comparison: ComparisonResult): Promise<void>;
-  getComparisons(srcEnv: string, destEnv: string, dbName: string, type?: string): Promise<ComparisonResult[]>;
+  getComparisons(srcEnv: string, destEnv: string, dbName: string, type?: string, databaseType?: string, projectId?: string): Promise<ComparisonResult[]>;
   getLatestComparisons(limit?: number): Promise<ComparisonResult[]>;
 
   // --- Migration History ---

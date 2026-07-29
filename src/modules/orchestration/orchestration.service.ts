@@ -70,6 +70,8 @@ export class OrchestrationService {
         return await this.securityOrchestrator.testConnection(payload);
       case 'detect-databases':
         return await this.securityOrchestrator.detectDatabases(payload);
+      case 'detect-schemas':
+        return await this.securityOrchestrator.detectSchemas(payload);
       case 'git-status':
         return await this.gitOrchestrator.gitStatus(payload);
       case 'git-init':

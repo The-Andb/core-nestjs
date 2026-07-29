@@ -8,6 +8,8 @@ export interface IDatabaseConfig {
   password?: string;
   database?: string;
   socketPath?: string;
+  /** Postgres schema to target (defaults to 'public' when unset) */
+  schema?: string;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   [key: string]: any;
 }
@@ -84,6 +86,10 @@ export interface IDatabaseDriver {
 
 export interface IIntrospectionService {
   listDatabases?(): Promise<string[]>;
+  /** Postgres-only: list schemas within the current database */
+  listSchemas?(): Promise<string[]>;
+  /** Postgres-only: set the active schema used to scope subsequent introspection calls */
+  setSchema?(schema: string): void;
   listTables(dbName: string): Promise<string[]>;
   listViews(dbName: string): Promise<string[]>;
   listProcedures(dbName: string): Promise<string[]>;

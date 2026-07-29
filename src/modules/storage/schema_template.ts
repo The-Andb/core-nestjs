@@ -5,6 +5,7 @@ export const schemaTemplateSql = `
 
 CREATE TABLE ddl_exports (
   id TEXT PRIMARY KEY,
+  project_id TEXT DEFAULT '',
   environment TEXT NOT NULL COLLATE NOCASE,
   database_name TEXT NOT NULL COLLATE NOCASE,
   database_type TEXT DEFAULT 'mysql',
@@ -20,11 +21,12 @@ CREATE TABLE ddl_exports (
   file_path TEXT,
   exported_at DATETIME DEFAULT CURRENT_TIMESTAMP,
   updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-  UNIQUE(environment, database_name, export_type, export_name, database_type)
+  UNIQUE(project_id, environment, database_name, export_type, export_name, database_type)
 );
 
 CREATE TABLE comparisons (
   id TEXT PRIMARY KEY,
+  project_id TEXT DEFAULT '',
   source_env TEXT NOT NULL COLLATE NOCASE,
   target_env TEXT NOT NULL COLLATE NOCASE,
   database_name TEXT NOT NULL COLLATE NOCASE,
@@ -36,7 +38,7 @@ CREATE TABLE comparisons (
   alter_statements TEXT,
   file_path TEXT,
   compared_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-  UNIQUE(source_env, target_env, database_name, ddl_type, ddl_name, database_type)
+  UNIQUE(project_id, source_env, target_env, database_name, ddl_type, ddl_name, database_type)
 );
 
 CREATE TABLE migration_history (
@@ -54,6 +56,7 @@ CREATE TABLE migration_history (
 
 CREATE TABLE ddl_snapshots (
   id TEXT PRIMARY KEY,
+  project_id TEXT DEFAULT '',
   environment TEXT NOT NULL COLLATE NOCASE,
   database_name TEXT NOT NULL COLLATE NOCASE,
   database_type TEXT DEFAULT 'mysql',

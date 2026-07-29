@@ -126,6 +126,8 @@ export interface IDiffOperation {
   tableName?: string;
   definition?: string;
   oldDefinition?: string;
+  /** Cross-engine migration warnings (e.g. UNSIGNED range loss, ENUM fallback) */
+  warnings?: string[];
 }
 
 export interface ITableDiff {
@@ -137,8 +139,20 @@ export interface ITableDiff {
 export interface IObjectDiff {
   type: 'VIEW' | 'PROCEDURE' | 'FUNCTION' | 'EVENT' | 'TRIGGER';
   name: string;
+  /**
+   * For TRIGGERs: the table the trigger is bound to.
+   * Required to generate valid `DROP TRIGGER ... ON "table_name"` in Postgres.
+   */
+  tableName?: string;
   operation: 'CREATE' | 'DROP' | 'REPLACE';
   definition?: string;
+  /**
+   * When true, the generated DDL cannot be applied automatically and must be
+   * reviewed + edited by the user before execution (e.g. cross-engine trigger body).
+   */
+  requiresManualReview?: boolean;
+  /** Human-readable warnings attached to this diff object */
+  warnings?: string[];
 }
 
 export interface ISchemaDiff {

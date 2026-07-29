@@ -202,7 +202,7 @@ describe('ComparatorService', () => {
         \`id\` int,
         \`name\` varchar(255)
       )`;
-      const diff = service.compareTables(srcDDL, destDDL, 'mysql', 'mysql');
+      const diff = service.compareTables(srcDDL, destDDL, 'mysql', 'mysql', true);
       expect(diff.hasChanges).toBe(true);
       expect(diff.operations).toContainEqual(expect.objectContaining({
         type: 'MODIFY',

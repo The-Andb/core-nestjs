@@ -9,10 +9,15 @@ import {
 } from '../../common/interfaces/diff.interface';
 import { IIntrospectionService } from '../../common/interfaces/driver.interface';
 import { MysqlMigrator } from '../migrator/mysql/mysql.migrator';
+import { PostgresMigrator } from '../migrator/postgres/postgres.migrator';
+import { DialectTranslatorService } from '../parser/dialect-translator.service';
 
 export class ComparatorService {
   private readonly logger = getLogger({ logName: 'ComparatorService' });
-  private readonly migrator = new MysqlMigrator();
+  /** Migrator instances — selected based on destDialect at call time */
+  private readonly mysqlMigrator = new MysqlMigrator();
+  private readonly postgresMigrator = new PostgresMigrator();
+  private readonly translator = new DialectTranslatorService();
   private readonly TRIGGERS = 'TRIGGERS';
   private readonly TABLES = 'TABLES';
 
@@ -21,6 +26,16 @@ export class ComparatorService {
     private readonly storageService: any,
     private readonly configService: any,
   ) { }
+
+  /**
+   * Select the correct migrator for the destination dialect.
+   * Falls back to MySQL migrator for unknown / same-engine scenarios.
+   */
+  private getMigrator(destDialect: string = 'mysql'): MysqlMigrator | PostgresMigrator {
+    const d = (destDialect || 'mysql').toLowerCase();
+    if (d === 'postgres' || d === 'postgresql') return this.postgresMigrator;
+    return this.mysqlMigrator;
+  }
 
   /**
    * Compare two CREATE TABLE statements and return differences
@@ -71,6 +86,7 @@ export class ComparatorService {
           name: op.name,
           tableName,
           definition: op.def,
+          warnings: op.warnings?.length ? op.warnings : undefined,
         });
       } else if (op.type === 'MODIFY') {
         operations.push({
@@ -79,6 +95,7 @@ export class ComparatorService {
           name: op.name,
           tableName,
           definition: op.def,
+          warnings: op.warnings?.length ? op.warnings : undefined,
         });
       }
     });
@@ -196,7 +213,7 @@ export class ComparatorService {
     destDialect: string = 'mysql',
     strictColumnOrder: boolean = false,
   ) {
-    const alterColumns: { type: 'ADD' | 'MODIFY'; name: string; def: string }[] = [];
+    const alterColumns: { type: 'ADD' | 'MODIFY'; name: string; def: string; warnings?: string[] }[] = [];
     const missingColumns: string[] = [];
     // Track the last column that exists in BOTH src and dest, so AFTER `col`
     // always references a column the target database actually has.
@@ -212,7 +229,15 @@ export class ComparatorService {
 
       if (!destCol) {
         // ADD
-        const colDef = typeof srcCol === 'string' ? srcCol : (srcCol.rawDefinition || srcCol.definition);
+        const rawColDef = typeof srcCol === 'string' ? srcCol : (srcCol.rawDefinition || srcCol.definition);
+        const colWarnings: string[] = [];
+        let colDef = rawColDef;
+        // Cross-engine: translate column definition to dest dialect
+        if (srcDialect !== destDialect && typeof srcCol !== 'string') {
+          const translated = this._translateColumnDef(srcCol, srcDialect, destDialect);
+          colDef = translated.definition || rawColDef;
+          colWarnings.push(...translated.warnings);
+        }
         let position = '';
         if (destDialect === 'mysql') {
           if (prevExistingColumnName) {
@@ -225,21 +250,30 @@ export class ComparatorService {
           }
         }
         const def = `${colDef} ${position}`.trim();
-        alterColumns.push({ type: 'ADD', name: columnName, def: def });
+        alterColumns.push({ type: 'ADD', name: columnName, def, warnings: colWarnings });
       } else {
-        // Check MODIFY
-        if (srcCol && destCol && typeof srcCol !== 'string' && typeof destCol !== 'string') {
-          // Semantic structural comparison
-          const properties = ['type', 'notNull', 'default', 'autoIncrement', 'unsigned', 'collate', 'comment'];
-          let hasChange = false;
+          // Check MODIFY
+          if (srcCol && destCol && typeof srcCol !== 'string' && typeof destCol !== 'string') {
+            // Semantic structural comparison
+            const properties = ['type', 'notNull', 'default', 'autoIncrement', 'unsigned', 'collate', 'comment'];
+            let hasChange = false;
+            const colWarnings: string[] = [];
 
-          for (const prop of properties) {
-            if (SemanticMapper.shouldIgnoreProperty(prop, srcDialect, destDialect)) continue;
-            if (!SemanticMapper.arePropertiesEqual(prop, srcCol[prop], destCol[prop], srcDialect, destDialect)) {
-              hasChange = true;
-              break;
+            // UNSIGNED cross-engine warning (ignored in compare, but surfaces as warning)
+            if (srcDialect !== destDialect && srcCol.unsigned) {
+              colWarnings.push(
+                `Column "${columnName}": MySQL UNSIGNED dropped in Postgres — integer range check lost. ` +
+                `Consider CHECK ("${columnName}" >= 0) manually.`,
+              );
             }
-          }
+
+            for (const prop of properties) {
+              if (SemanticMapper.shouldIgnoreProperty(prop, srcDialect, destDialect)) continue;
+              if (!SemanticMapper.arePropertiesEqual(prop, srcCol[prop], destCol[prop], srcDialect, destDialect)) {
+                hasChange = true;
+                break;
+              }
+            }
 
           // Check for position shift in MySQL
           let positionChanged = false;
@@ -268,10 +302,18 @@ export class ComparatorService {
           const hasPositionChange = strictColumnOrder && positionChanged;
           if (hasChange || hasPositionChange) {
             let def = srcCol.rawDefinition || srcCol.definition || '';
+            // Cross-engine: translate column definition to dest dialect
+            if (srcDialect !== destDialect) {
+              const translated = this._translateColumnDef(srcCol, srcDialect, destDialect);
+              def = translated.definition || def;
+              if (translated.warnings.length > 0) {
+                colWarnings.push(...translated.warnings);
+              }
+            }
             if (hasPositionChange && !def.toUpperCase().includes('FIRST') && !def.toUpperCase().includes('AFTER')) {
               def = `${def} ${positionDef}`.trim();
             }
-            alterColumns.push({ type: 'MODIFY', name: columnName, def });
+            alterColumns.push({ type: 'MODIFY', name: columnName, def, warnings: colWarnings });
           }
         } else {
           // Fallback to string normalization
@@ -301,42 +343,50 @@ export class ComparatorService {
     return { alterColumns, missingColumns };
   }
 
+  /**
+   * Normalize an index's structural identity (columns + type) for cross-dialect comparison.
+   * Comparing raw `.definition` text breaks across engines: MySQL emits backtick-quoted
+   * `KEY \`idx\` (\`col\`) USING BTREE` while Postgres has no `.definition` field at all
+   * (see PostgresAstParser), causing every index to appear ADD+DROP even when identical.
+   */
+  private _indexSignature(idx: any): string {
+    const cols = Array.isArray(idx?.columns)
+      ? idx.columns
+      : String(idx?.columns || '').split(',').map((c: string) => c.trim());
+    const normalizedCols = cols.map((c: string) => c.replace(/[`"\[\]]/g, '').trim().toLowerCase());
+    const type = (idx?.type || 'INDEX').toUpperCase();
+    return `${type}(${normalizedCols.join(',')})`;
+  }
+
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   private compareIndexes(srcTable: any, destTable: any): IDiffOperation[] {
     const ops: IDiffOperation[] = [];
 
+    const srcIndexes: any[] = Array.isArray(srcTable.indexes) ? srcTable.indexes : Object.values(srcTable.indexes || {});
+    const destIndexes: any[] = Array.isArray(destTable.indexes) ? destTable.indexes : Object.values(destTable.indexes || {});
+
     // 1. Check for new or changed indexes
-    const srcIndexNames = Array.isArray(srcTable.indexes) ? srcTable.indexes.map((i: any) => i.name) : Object.keys(srcTable.indexes);
-    for (const indexName of srcIndexNames) {
-      let srcDef: any = Array.isArray(srcTable.indexes) ? srcTable.indexes.find((i: any) => i.name === indexName) : srcTable.indexes[indexName];
-      if (typeof srcDef !== 'string') srcDef = srcDef?.definition || String(srcDef || '');
-      srcDef = srcDef.replace(/,$/, '').trim();
+    for (const srcIdx of srcIndexes) {
+      const indexName = typeof srcIdx === 'string' ? srcIdx : srcIdx.name;
+      const srcDefText = (typeof srcIdx === 'string' ? srcIdx : (srcIdx.rawDefinition || srcIdx.definition || '')).toString().replace(/,$/, '').trim();
+      const destIdx = destIndexes.find((i: any) => (typeof i === 'string' ? i : i.name) === indexName);
 
-      if (!destTable.indexes || (Array.isArray(destTable.indexes) ? !destTable.indexes.find((i: any) => i.name === indexName) : !destTable.indexes[indexName])) {
+      if (!destIdx) {
         // ADD
-        ops.push({ type: 'ADD', target: 'INDEX', name: indexName, definition: srcDef });
-      } else {
-        // COMPARE
-        let destDef: any = Array.isArray(destTable.indexes) ? destTable.indexes.find((i: any) => i.name === indexName) : destTable.indexes[indexName];
-        if (typeof destDef !== 'string') destDef = destDef?.definition || String(destDef || '');
-        destDef = destDef.replace(/,$/, '').trim();
-        const normSrc = this._normalizeDef(srcDef);
-        const normDest = this._normalizeDef(destDef);
-
-        if (normSrc !== normDest) {
-          // DROP + ADD (Modify)
-          // Legacy logic was: push DROP then push ADD string.
-          // Here we return explicit ops
+        ops.push({ type: 'ADD', target: 'INDEX', name: indexName, definition: srcDefText });
+      } else if (typeof srcIdx !== 'string' && typeof destIdx !== 'string') {
+        // COMPARE structurally (dialect-agnostic): same columns + same index type
+        if (this._indexSignature(srcIdx) !== this._indexSignature(destIdx)) {
           ops.push({ type: 'DROP', target: 'INDEX', name: indexName });
-          ops.push({ type: 'ADD', target: 'INDEX', name: indexName, definition: srcDef });
+          ops.push({ type: 'ADD', target: 'INDEX', name: indexName, definition: srcDefText });
         }
       }
     }
 
     // 2. Check for deprecated indexes
-    const destIndexNames = Array.isArray(destTable.indexes) ? destTable.indexes.map((i: any) => i.name) : Object.keys(destTable.indexes || {});
-    for (const indexName of destIndexNames) {
-      const srcHasIdx = Array.isArray(srcTable.indexes) ? srcTable.indexes.find((i: any) => i.name === indexName) : srcTable.indexes[indexName];
+    for (const destIdx of destIndexes) {
+      const indexName = typeof destIdx === 'string' ? destIdx : destIdx.name;
+      const srcHasIdx = srcIndexes.some((i: any) => (typeof i === 'string' ? i : i.name) === indexName);
       if (!srcHasIdx) {
         ops.push({ type: 'DROP', target: 'INDEX', name: indexName });
       }
@@ -345,40 +395,55 @@ export class ComparatorService {
     return ops;
   }
 
+  /**
+   * Normalize a foreign key's structural identity for cross-dialect comparison.
+   * Field names differ across parser adapters (MySQL: localColumns/referencedTable/
+   * referencedColumns; Postgres: columns/refTable/refColumns), and only the MySQL
+   * adapter populates `.definition` — comparing raw definition text always disagreed
+   * for Postgres FKs, reporting every FK as changed.
+   */
+  private _fkSignature(fk: any): string {
+    const localCols = (fk?.columns || fk?.localColumns || []);
+    const normalizedLocalCols = (Array.isArray(localCols) ? localCols : String(localCols).split(','))
+      .map((c: string) => c.replace(/[`"\[\]]/g, '').trim().toLowerCase());
+    const refTable = String(fk?.refTable || fk?.referencedTable || '').replace(/[`"\[\]]/g, '').trim().toLowerCase();
+    const refCols = (fk?.refColumns || fk?.referencedColumns || []);
+    const normalizedRefCols = (Array.isArray(refCols) ? refCols : String(refCols).split(','))
+      .map((c: string) => c.replace(/[`"\[\]]/g, '').trim().toLowerCase());
+    const onDelete = String(fk?.onDelete || '').toUpperCase().trim();
+    const onUpdate = String(fk?.onUpdate || '').toUpperCase().trim();
+    return `(${normalizedLocalCols.join(',')})->${refTable}(${normalizedRefCols.join(',')})|DEL:${onDelete}|UPD:${onUpdate}`;
+  }
+
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   private compareForeignKeys(srcTable: any, destTable: any): IDiffOperation[] {
     const ops: IDiffOperation[] = [];
 
+    const srcFKs: any[] = Array.isArray(srcTable.foreignKeys) ? srcTable.foreignKeys : Object.values(srcTable.foreignKeys || {});
+    const destFKs: any[] = Array.isArray(destTable.foreignKeys) ? destTable.foreignKeys : Object.values(destTable.foreignKeys || {});
+
     // 1. Check for new or changed foreign keys
-    const srcFKNames = Array.isArray(srcTable.foreignKeys) ? srcTable.foreignKeys.map((f: any) => f.name) : Object.keys(srcTable.foreignKeys);
-    for (const fkName of srcFKNames) {
-      let srcDef: any = Array.isArray(srcTable.foreignKeys) ? srcTable.foreignKeys.find((f: any) => f.name === fkName) : srcTable.foreignKeys[fkName];
-      if (typeof srcDef !== 'string') srcDef = srcDef?.definition || String(srcDef || '');
-      srcDef = srcDef.replace(/,$/, '').trim();
+    for (const srcFK of srcFKs) {
+      const fkName = typeof srcFK === 'string' ? srcFK : srcFK.name;
+      const srcDefText = (typeof srcFK === 'string' ? srcFK : (srcFK.rawDefinition || srcFK.definition || '')).toString().replace(/,$/, '').trim();
+      const destFK = destFKs.find((f: any) => (typeof f === 'string' ? f : f.name) === fkName);
 
-      if (!destTable.foreignKeys || (Array.isArray(destTable.foreignKeys) ? !destTable.foreignKeys.find((f: any) => f.name === fkName) : !destTable.foreignKeys[fkName])) {
+      if (!destFK) {
         // ADD
-        ops.push({ type: 'ADD', target: 'FOREIGN_KEY', name: fkName, definition: srcDef });
-      } else {
-        // COMPARE
-        let destDef: any = Array.isArray(destTable.foreignKeys) ? destTable.foreignKeys.find((f: any) => f.name === fkName) : destTable.foreignKeys[fkName];
-        if (typeof destDef !== 'string') destDef = destDef?.definition || String(destDef || '');
-        destDef = destDef.replace(/,$/, '').trim();
-        const normSrc = this._normalizeDef(srcDef);
-        const normDest = this._normalizeDef(destDef);
-
-        if (normSrc !== normDest) {
-          // DROP + ADD
+        ops.push({ type: 'ADD', target: 'FOREIGN_KEY', name: fkName, definition: srcDefText });
+      } else if (typeof srcFK !== 'string' && typeof destFK !== 'string') {
+        // COMPARE structurally (dialect-agnostic): same local/referenced columns + ON DELETE/UPDATE
+        if (this._fkSignature(srcFK) !== this._fkSignature(destFK)) {
           ops.push({ type: 'DROP', target: 'FOREIGN_KEY', name: fkName });
-          ops.push({ type: 'ADD', target: 'FOREIGN_KEY', name: fkName, definition: srcDef });
+          ops.push({ type: 'ADD', target: 'FOREIGN_KEY', name: fkName, definition: srcDefText });
         }
       }
     }
 
     // 2. Check for deprecated foreign keys
-    const destFKNames = Array.isArray(destTable.foreignKeys) ? destTable.foreignKeys.map((f: any) => f.name) : Object.keys(destTable.foreignKeys || {});
-    for (const fkName of destFKNames) {
-      const srcHasFK = Array.isArray(srcTable.foreignKeys) ? srcTable.foreignKeys.find((f: any) => f.name === fkName) : srcTable.foreignKeys[fkName];
+    for (const destFK of destFKs) {
+      const fkName = typeof destFK === 'string' ? destFK : destFK.name;
+      const srcHasFK = srcFKs.some((f: any) => (typeof f === 'string' ? f : f.name) === fkName);
       if (!srcHasFK) {
         ops.push({ type: 'DROP', target: 'FOREIGN_KEY', name: fkName });
       }
@@ -438,16 +503,44 @@ export class ComparatorService {
   /**
    * Compare two TRIGGERS
    */
-  compareTriggers(name: string, srcDDL: string, destDDL: string): IObjectDiff | null {
+  compareTriggers(
+    name: string,
+    srcDDL: string,
+    destDDL: string,
+    srcDialect: string = 'mysql',
+    destDialect: string = 'mysql',
+  ): IObjectDiff | null {
     if (!srcDDL && !destDDL) return null;
-    if (srcDDL && !destDDL)
-      return { type: 'TRIGGER', name, operation: 'CREATE', definition: srcDDL };
-    if (!srcDDL && destDDL) return { type: 'TRIGGER', name, operation: 'DROP' };
 
-    const srcTrigger = this.parser.parseTrigger(srcDDL);
-    const destTrigger = this.parser.parseTrigger(destDDL);
+    const srcTriggerMeta = srcDDL ? this.parser.parseTrigger(srcDDL) : null;
+    const tableName = srcTriggerMeta?.tableName || undefined;
+    const isCrossEngine = srcDialect !== destDialect;
 
-    if (!srcTrigger || !destTrigger) {
+    if (srcDDL && !destDDL) {
+      // Trigger exists in source, missing in dest — CREATE
+      if (isCrossEngine) {
+        const { translated, requiresManualReview, warnings } =
+          this.translator.translateTriggerBody(srcDDL, srcDialect, destDialect);
+        return {
+          type: 'TRIGGER', name, tableName,
+          operation: 'CREATE',
+          definition: translated,
+          requiresManualReview,
+          warnings: warnings.length ? warnings : undefined,
+        };
+      }
+      return { type: 'TRIGGER', name, tableName, operation: 'CREATE', definition: srcDDL };
+    }
+
+    if (!srcDDL && destDDL) {
+      // Missing in source — DROP
+      const destMeta = this.parser.parseTrigger(destDDL);
+      return { type: 'TRIGGER', name, tableName: destMeta?.tableName, operation: 'DROP' };
+    }
+
+    const destTrigger = this.parser.parseTrigger(destDDL!);
+
+    if (!srcTriggerMeta || !destTrigger) {
       // Fallback to string compare
       return this.compareGenericDDL('TRIGGER' as any, name, srcDDL, destDDL);
     }
@@ -457,14 +550,25 @@ export class ComparatorService {
 
     // Specialized compare logic from Legacy
     const hasChanges =
-      srcTrigger.timing !== destTrigger.timing ||
-      srcTrigger.event !== destTrigger.event ||
-      srcTrigger.tableName !== destTrigger.tableName ||
+      srcTriggerMeta.timing !== destTrigger.timing ||
+      srcTriggerMeta.event !== destTrigger.event ||
+      srcTriggerMeta.tableName !== destTrigger.tableName ||
       this.parser.normalizeRoutineDDL(cleanSrc) !==
       this.parser.normalizeRoutineDDL(cleanDest);
 
     if (hasChanges) {
-      return { type: 'TRIGGER', name, operation: 'REPLACE', definition: srcDDL };
+      if (isCrossEngine) {
+        const { translated, requiresManualReview, warnings } =
+          this.translator.translateTriggerBody(srcDDL, srcDialect, destDialect);
+        return {
+          type: 'TRIGGER', name, tableName,
+          operation: 'REPLACE',
+          definition: translated,
+          requiresManualReview,
+          warnings: warnings.length ? warnings : undefined,
+        };
+      }
+      return { type: 'TRIGGER', name, tableName, operation: 'REPLACE', definition: srcDDL };
     }
 
     return null;
@@ -713,13 +817,13 @@ export class ComparatorService {
           }
         }
 
-        const hasChange = metaChanged || this._hasRealChange(srcDDL, destDDL, storageType, strictColumnOrder);
-
-        if (hasChange) {
-          status = 'different';
-          if (storageType === 'TABLES') {
-            const tableDiff = this.compareTables(srcDDL, destDDL, srcDialect, destDialect, strictColumnOrder);
-            alterStatements = this.migrator.generateTableAlterSQL(tableDiff);
+        if (storageType === 'TABLES') {
+          // For tables, always run the authoritative AST diff with proper dialects.
+          // No string-gate here — compareTables has its own fast path for identical DDLs.
+          const tableDiff = this.compareTables(srcDDL, destDDL, srcDialect, destDialect, strictColumnOrder);
+          if (tableDiff.hasChanges || metaChanged) {
+            status = 'different';
+            alterStatements = this.getMigrator(destDialect).generateTableAlterSQL(tableDiff);
             const colCount = tableDiff.operations.filter(op => op.target === 'COLUMN').length;
             const idxCount = tableDiff.operations.filter(op => op.target === 'INDEX').length;
             diffSummary = `[UPDATED] ${name}: col=${colCount}, idx=${idxCount}`;
@@ -727,26 +831,28 @@ export class ComparatorService {
               diffSummary = `[UPDATED] ${name} (metadata changed)`;
             }
           } else {
+            status = 'equal';
+          }
+        } else {
+          // For routines/triggers: use string gate as fast pre-filter, then precise compare.
+          const hasChange = metaChanged || this._hasRealChange(srcDDL, destDDL, storageType, strictColumnOrder);
+          if (hasChange) {
             const objDiff = (storageType === 'TRIGGERS')
               ? this.compareTriggers(name, srcDDL, destDDL)
               : this.compareGenericDDL(singularType as any, name, srcDDL, destDDL);
 
             if (objDiff) {
-              alterStatements = this.migrator.generateObjectSQL(objDiff);
+              status = 'different';
+              alterStatements = this.getMigrator(destDialect).generateObjectSQL(objDiff);
               diffSummary = `[UPDATED] ${name}`;
             } else {
-              // _hasRealChange() said content differs but compareGenericDDL found no
-              // structural diff after strict normalization. This can happen when the
-              // DEFINER or whitespace alone differs, OR when normalization strategies
-              // disagree. Trust _hasRealChange as a fallback: mark as different so
-              // the user can inspect the raw DDL side-by-side and decide.
-              status = 'different';
-              alterStatements = [srcDDL]; // Full REPLACE as fallback
-              diffSummary = `[UPDATED] ${name} (content differs)`;
+              // String gate fired but precise normalization sees no diff — trust the
+              // precise result (DEFINER / whitespace-only diff, or idempotency of patterns).
+              status = 'equal';
             }
+          } else {
+            status = 'equal';
           }
-        } else {
-          status = 'equal';
         }
       }
 
@@ -822,6 +928,23 @@ export class ComparatorService {
   private _unescapeHtml(s: string): string {
     if (!s) return '';
     return s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+  }
+
+  /**
+   * Translate a single parsed column definition from srcDialect to destDialect.
+   * Wraps DialectTranslatorService.translateColumnDefinition with graceful fallback.
+   */
+  private _translateColumnDef(
+    parsedCol: any,
+    srcDialect: string,
+    destDialect: string,
+  ): { definition: string; warnings: string[] } {
+    try {
+      return this.translator.translateColumnDefinition(parsedCol, srcDialect, destDialect);
+    } catch (err) {
+      this.logger.warn(`[Translator] Failed to translate column "${parsedCol?.name}": ${(err as Error).message}`);
+      return { definition: parsedCol?.rawDefinition || '', warnings: [] };
+    }
   }
 
   /**
@@ -1010,108 +1133,17 @@ export class ComparatorService {
   }
 
   /**
-   * Filter false-positive changes (Legacy parity)
+   * String-based pre-filter for routine/trigger DDL changes.
+   * Tables are compared directly via compareTables() in compareFromStorage — no gate needed.
    */
-  private _hasRealChange(src: string, dest: string, type: string, strictColumnOrder: boolean = false): boolean {
-    if (type === 'TABLES' || type === 'TABLE') {
-      const cleanFn = (text: string) => {
-        let cleaned = this._unescapeHtml(text);
-        cleaned = this.parser.normalize(cleaned, { ignoreDefiner: true, ignoreWhitespace: true });
-        // Aggressive comment removal for environmental parity
-        cleaned = cleaned.replace(/--.*$/gm, '').replace(/\/\*[\s\S]*?\*\//g, '');
-        cleaned = this._applyNormalization(cleaned);
-        // Remove CHARACTER SET and COLLATE to avoid environmental noise
-        cleaned = cleaned.replace(/CHARACTER SET [a-zA-Z0-9_]+/gi, '').replace(/COLLATE [a-zA-Z0-9_]+/gi, '');
-        // Remove USING BTREE, ROW_FORMAT, and AUTO_INCREMENT to avoid environmental noise
-        cleaned = cleaned.replace(/\busing\s+btree\b/gi, '');
-        cleaned = cleaned.replace(/\brow_format\s*=\s*[a-zA-Z0-9_]+\b/gi, '');
-        cleaned = cleaned.replace(/\bauto_increment\s*=\s*[0-9]+\b/gi, '');
-        cleaned = cleaned.replace(/[`'"]/g, '').toLowerCase();
-
-        // Sort columns and indexes/keys alphabetically to ignore order/position changes
-        if (!strictColumnOrder) {
-          try {
-            const firstParen = cleaned.indexOf('(');
-            const lastParen = cleaned.lastIndexOf(')');
-            if (firstParen !== -1 && lastParen !== -1) {
-              const header = cleaned.substring(0, firstParen).replace(/\s+/g, '');
-              const footer = cleaned.substring(lastParen + 1).replace(/\s+/g, '');
-              const body = cleaned.substring(firstParen + 1, lastParen);
-              
-              const parts: string[] = [];
-              let current = '';
-              let depth = 0;
-              for (let i = 0; i < body.length; i++) {
-                const char = body[i];
-                if (char === '(') depth++;
-                if (char === ')') depth--;
-                if (char === ',' && depth === 0) {
-                  parts.push(current.trim());
-                  current = '';
-                } else {
-                  current += char;
-                }
-              }
-              if (current.trim()) parts.push(current.trim());
-
-              const cols: string[] = [];
-              const keys: string[] = [];
-              for (const part of parts) {
-                const cleanedPart = part.replace(/\s+/g, '');
-                if (!cleanedPart) continue;
-                if (
-                  cleanedPart.startsWith('primarykey') ||
-                  cleanedPart.startsWith('key') ||
-                  cleanedPart.startsWith('index') ||
-                  cleanedPart.startsWith('unique') ||
-                  cleanedPart.startsWith('constraint') ||
-                  cleanedPart.startsWith('foreignkey')
-                ) {
-                  keys.push(cleanedPart);
-                } else {
-                  cols.push(cleanedPart);
-                }
-              }
-
-              cols.sort();
-              keys.sort();
-
-              return `${header}(${cols.join(',')};${keys.join(',')})${footer}`;
-            }
-          } catch (e) {
-            // Fallback to simple space collapse if anything fails
-          }
-        }
-
-        return cleaned.replace(/\s+/g, '');
-      };
-
-      const ns = cleanFn(src);
-      const nd = cleanFn(dest);
-
-      if (ns === nd) return false;
-
-      // DEBUG: Write mismatch to file to see what remains
-      try {
-        const fs = require('fs');
-        const logContent = `--- SRC CLEANED ---\n${ns}\n--- DEST CLEANED ---\n${nd}\n------------------\n`;
-        fs.appendFileSync('/Volumes/FlexibleWorkplace/The-Andb/mismatch.txt', logContent);
-      } catch(e) {}
-
-      const diff = this.compareTables(src, dest, undefined, undefined, strictColumnOrder);
-      return diff.hasChanges;
-    }
-
+  private _hasRealChange(src: string, dest: string, _type: string, _strictColumnOrder: boolean = false): boolean {
     const cleanRoutine = (text: string) => {
       let cleaned = this._unescapeHtml(text);
       cleaned = this._applyNormalization(cleaned);
       return this.parser.normalizeRoutineDDL(cleaned);
     };
 
-    const ns = cleanRoutine(src);
-    const nd = cleanRoutine(dest);
-
-    return ns !== nd;
+    return cleanRoutine(src) !== cleanRoutine(dest);
   }
 
   /**
@@ -1125,7 +1157,7 @@ export class ComparatorService {
     if (detectedType === 'TABLE') {
       const tableDiff = this.compareTables(srcDDL, destDDL);
       // Handle arbitrary table generation properly
-      const alterStatements = tableDiff.hasChanges ? this.migrator.generateTableAlterSQL(tableDiff) : [];
+      const alterStatements = tableDiff.hasChanges ? this.getMigrator('mysql').generateTableAlterSQL(tableDiff) : [];
       if (!tableDiff.hasChanges && srcDDL.trim() !== destDDL.trim()) {
         alterStatements.push(srcDDL);
       } else if (tableDiff.hasChanges && alterStatements.length === 0) {
@@ -1151,8 +1183,8 @@ export class ComparatorService {
       name: diff ? diff.name : 'arbitrary',
       status: isDifferent ? 'different' : (srcDDL && destDDL ? 'equal' : (!srcDDL && !destDDL ? 'missing' : (srcDDL ? 'missing_in_target' : 'missing_in_source'))),
       type: storageType,
-      ddl: diff ? this.migrator.generateObjectSQL(diff) : (isDifferent ? [srcDDL] : []),
-      alterStatements: diff ? this.migrator.generateObjectSQL(diff) : (isDifferent ? [srcDDL] : []),
+      ddl: diff ? this.getMigrator('mysql').generateObjectSQL(diff) : (isDifferent ? [srcDDL] : []),
+      alterStatements: diff ? this.getMigrator('mysql').generateObjectSQL(diff) : (isDifferent ? [srcDDL] : []),
       diff: { source: srcDDL || null, target: destDDL || null }
     };
     return result;

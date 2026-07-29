@@ -23,17 +23,37 @@ export class SemanticDiffService {
       const sourceAst = this.parser.astify(sourceDDL, { database: dialect });
       const targetAst = this.parser.astify(targetDDL, { database: dialect });
 
-      // For simplicity in Phase 2, we assume single-table DDLs for playground/comparison
-      // In a full schema diff, this would loop over all detected tables
-      const sourceTable = Array.isArray(sourceAst) ? sourceAst[0] : sourceAst;
-      const targetTable = Array.isArray(targetAst) ? targetAst[0] : targetAst;
+      const sourceStatements = Array.isArray(sourceAst) ? sourceAst : [sourceAst];
+      const targetStatements = Array.isArray(targetAst) ? targetAst : [targetAst];
 
-      if (sourceTable && targetTable && sourceTable.type === 'create' && targetTable.type === 'create') {
-        const tableName = this.getTableName(sourceTable);
-        const diff = this.compareTableAst(sourceTable, targetTable);
-        if (diff.changes.length > 0) {
-          report.tables[tableName] = diff;
-          report.summary.push(...diff.changes.map(c => `Table '${tableName}': ${c.description}`));
+      const sourceTables = new Map<string, any>();
+      for (const stmt of sourceStatements) {
+        if (stmt && stmt.type === 'create') {
+          sourceTables.set(this.getTableName(stmt), stmt);
+        }
+      }
+      const targetTables = new Map<string, any>();
+      for (const stmt of targetStatements) {
+        if (stmt && stmt.type === 'create') {
+          targetTables.set(this.getTableName(stmt), stmt);
+        }
+      }
+
+      const allTableNames = new Set([...sourceTables.keys(), ...targetTables.keys()]);
+      for (const tableName of allTableNames) {
+        const sourceTable = sourceTables.get(tableName);
+        const targetTable = targetTables.get(tableName);
+
+        if (sourceTable && targetTable) {
+          const diff = this.compareTableAst(sourceTable, targetTable);
+          if (diff.changes.length > 0) {
+            report.tables[tableName] = diff;
+            report.summary.push(...diff.changes.map(c => `Table '${tableName}': ${c.description}`));
+          }
+        } else if (sourceTable && !targetTable) {
+          report.summary.push(`Table '${tableName}': exists in source but missing in target (Will be CREATED)`);
+        } else if (!sourceTable && targetTable) {
+          report.summary.push(`Table '${tableName}': missing in source but exists in target (Will be DROPPED)`);
         }
       }
     } catch (err: any) {

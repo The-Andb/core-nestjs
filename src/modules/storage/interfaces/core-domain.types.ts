@@ -52,6 +52,7 @@ export interface Metadata {
 
 export interface DdlExport {
   id: string;
+  project_id: string;
   environment: string;
   database_name: string;
   export_type: string;
@@ -68,6 +69,7 @@ export interface DdlExport {
 
 export interface DdlSnapshot {
   id: string;
+  project_id: string;
   environment: string;
   database_name: string;
   ddl_type: string;
@@ -80,6 +82,7 @@ export interface DdlSnapshot {
 
 export interface ComparisonResult {
   id: string;
+  project_id: string;
   source_env: string;
   target_env: string;
   database_name: string;
