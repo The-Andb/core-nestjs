@@ -4,6 +4,7 @@ import { GitOrchestrator } from './git-orchestrator.service';
 import { STORAGE_ENVIRONMENTS_DIR } from '../storage/strategy/base-storage.strategy';
 import { ISafetyReport, SafetyLevel } from '../../common/interfaces/schema.interface';
 import { ConnectionUtil } from '../../common/utils/connection.util';
+import { retryWithBackoff } from '../../common/utils/retry';
 import { ImpactAnalysisService } from '../safety/impact-analysis.service';
 
 export class SchemaOrchestrator {
@@ -281,6 +282,21 @@ export class SchemaOrchestrator {
     return await this.performLiveMigration(destEnv, destConn, safeObjects, safetyReport, payload);
   }
 
+  /**
+   * M2: There is deliberately NO transaction wrapper around this migration.
+   * MySQL DDL statements (CREATE/ALTER/DROP TABLE, etc.) each trigger an
+   * implicit commit — MySQL has no concept of a transactional DDL block, so
+   * wrapping this in BEGIN/COMMIT would not actually make a multi-statement
+   * object atomically rollback-able; it would just be misleading. Postgres
+   * *does* support transactional DDL, but since this orchestrator runs
+   * cross-dialect against whichever `destConn.type` is active, we do not
+   * special-case it here. This is a known, largely unavoidable constraint
+   * for MySQL targets — not an oversight — which is why M1 (partial-apply
+   * tracking) and M4 (idempotent re-run) exist: a failed multi-statement
+   * object can leave some of its statements applied, and a re-run needs to
+   * be able to tell "0 of N ran" apart from "K of N ran" and skip work
+   * that already succeeded.
+   */
   private async performLiveMigration(
     destEnv: string,
     destConn: any,
@@ -314,89 +330,134 @@ export class SchemaOrchestrator {
 
       await destDriver.query(this.migrator.disableForeignKeyChecks());
 
-      for (const obj of objects) {
-        if (this.migrator.isNotMigrateCondition(obj.name)) {
-          this.logger.info(`Skipping restricted object: ${obj.name}`);
-          continue;
-        }
+      // M5: FK checks must be re-enabled even if something throws before or
+      // during the loop below (e.g. per-object validation errors that are
+      // NOT caught by the per-object try/catch, such as checkSafety() or the
+      // "no statements found" guard) — not only on the happy path.
+      try {
+        for (const obj of objects) {
+          if (this.migrator.isNotMigrateCondition(obj.name)) {
+            this.logger.info(`Skipping restricted object: ${obj.name}`);
+            continue;
+          }
 
-        const statements = (Array.isArray(obj.ddl) ? obj.ddl : [obj.ddl]).filter(Boolean);
-        if (statements.length === 0) {
-          throw new Error(`No SQL statements found to execute for object: ${obj.name} (${obj.type})`);
-        }
+          const statements = (Array.isArray(obj.ddl) ? obj.ddl : [obj.ddl]).filter(Boolean);
+          if (statements.length === 0) {
+            throw new Error(`No SQL statements found to execute for object: ${obj.name} (${obj.type})`);
+          }
 
-        // Individual safety check per object if needed, though global validation already ran
-        this.migrator.checkSafety(statements, force);
+          // Individual safety check per object if needed, though global validation already ran
+          this.migrator.checkSafety(statements, force);
 
-        // Handle Auto-Backup
-        if (autoBackup && this.requiresBackup(obj.status)) {
-          await this.handleObjectBackup(destEnv, dbName, obj, destIntro, destConn.type);
-        }
+          // Handle Auto-Backup
+          if (autoBackup && this.requiresBackup(obj.status)) {
+            await this.handleObjectBackup(destEnv, dbName, obj, destIntro, destConn.type);
+          }
 
-        try {
-          for (const statement of statements) {
-            if (statement) {
-              const execTime = new Date().toLocaleString();
-              try {
-                await destDriver.query(statement);
-                executedSqlBlocks.push(
-                  `-- ==================================================\n` +
-                  `-- Executed at: ${execTime}\n` +
-                  `-- Object: ${obj.name} (${obj.type})\n` +
-                  `-- Status: SUCCESS\n` +
-                  `-- ==================================================\n` +
-                  `${statement.trim()}${statement.trim().endsWith(';') ? '' : ';'}`
-                );
-              } catch (err: any) {
-                executedSqlBlocks.push(
-                  `-- ==================================================\n` +
-                  `-- Executed at: ${execTime}\n` +
-                  `-- Object: ${obj.name} (${obj.type})\n` +
-                  `-- Status: FAILED\n` +
-                  `-- Error: ${err.message}\n` +
-                  `-- ==================================================\n` +
-                  `/* FAILED COMMAND:\n${statement.trim()}\n*/`
-                );
-                throw err;
+          // M1: track which statement we're on so a failure partway through
+          // a multi-statement object is distinguishable from "0 of N ran".
+          const totalStatements = statements.length;
+          let statementIndex = 0;
+
+          try {
+            for (statementIndex = 0; statementIndex < statements.length; statementIndex++) {
+              const statement = statements[statementIndex];
+              if (statement) {
+                const execTime = new Date().toLocaleString();
+                try {
+                  // M4: skip statements that a previous (partially-failed)
+                  // run already applied, instead of erroring on "already
+                  // exists". Conservative: only single-clause ADD COLUMN /
+                  // CREATE TABLE / ADD INDEX statements are checked; reuses
+                  // existing introspection (listTables/getTableDDL) + the
+                  // parser rather than hand-rolling new existence SQL.
+                  const alreadyApplied = await this._isStatementAlreadyApplied(destIntro, dbName, destConn.type, statement);
+                  if (alreadyApplied) {
+                    this.logger.info(`[Migrate] Skipping already-applied statement for ${obj.name} (idempotent re-run)`);
+                    executedSqlBlocks.push(
+                      `-- ==================================================\n` +
+                      `-- Executed at: ${execTime}\n` +
+                      `-- Object: ${obj.name} (${obj.type})\n` +
+                      `-- Status: SKIPPED (already applied)\n` +
+                      `-- ==================================================\n` +
+                      `${statement.trim()}${statement.trim().endsWith(';') ? '' : ';'}`
+                    );
+                    continue;
+                  }
+
+                  // M3: only retry transient/connection-style failures
+                  // (ECONNRESET/ETIMEDOUT/PROTOCOL_CONNECTION_LOST/etc, see
+                  // src/common/utils/retry.ts) — real SQL errors (syntax,
+                  // constraint, duplicate object) are NOT retried and fail
+                  // immediately, same as before.
+                  await retryWithBackoff(() => destDriver.query(statement), {
+                    label: `statement ${statementIndex + 1}/${totalStatements} for ${obj.name}`,
+                  });
+                  executedSqlBlocks.push(
+                    `-- ==================================================\n` +
+                    `-- Executed at: ${execTime}\n` +
+                    `-- Object: ${obj.name} (${obj.type})\n` +
+                    `-- Status: SUCCESS\n` +
+                    `-- ==================================================\n` +
+                    `${statement.trim()}${statement.trim().endsWith(';') ? '' : ';'}`
+                  );
+                } catch (err: any) {
+                  executedSqlBlocks.push(
+                    `-- ==================================================\n` +
+                    `-- Executed at: ${execTime}\n` +
+                    `-- Object: ${obj.name} (${obj.type})\n` +
+                    `-- Status: FAILED\n` +
+                    `-- Error: ${err.message}\n` +
+                    `-- ==================================================\n` +
+                    `/* FAILED COMMAND:\n${statement.trim()}\n*/`
+                  );
+                  throw err;
+                }
               }
             }
+            successful.push(obj);
+
+            // Auto-Sync to Storage
+            // Ensure the local storage export is updated immediately so the comparison UI reflects 'EQUAL'
+            try {
+               // Normalized type for storage (e.g. procedures -> PROCEDURES, tables -> TABLES)
+               const storageType = obj.type.toUpperCase();
+               const isDrop = obj.status === 'DEPRECATED' || obj.status === 'deprecated' || obj.status === 'missing_in_source';
+
+               if (isDrop) {
+                  // Remove from storage to reflect drop
+                  await this.storageService.deleteDDL(destEnv, dbName, storageType, obj.name, destConn.type);
+                  this.logger.info(`Auto-synced (DELETE) storage for ${storageType} ${obj.name}`);
+               } else {
+                  let newDdl = await destIntro.getObjectDDL(dbName, obj.type, obj.name);
+                  if (newDdl) {
+                     // Normalize: Uppercase keywords so it matches what ExporterService does natively before saving
+                     newDdl = this.parser.uppercaseKeywords(newDdl);
+
+                     await this.storageService.saveDDL(destEnv, dbName, storageType, obj.name, newDdl, destConn.type);
+                     this.logger.info(`Auto-synced (UPSERT) storage for ${storageType} ${obj.name}`);
+                  } else {
+                     this.logger.warn(`Could not fetch new DDL for ${obj.name} after migration to update storage.`);
+                  }
+               }
+            } catch (syncErr: any) {
+               this.logger.warn(`Failed to auto-sync DDL to storage post-migration for ${obj.name}: ${syncErr.message}`);
+            }
+
+          } catch (err: any) {
+            failed.push({
+              ...obj,
+              error: err.message,
+              statementIndex,
+              totalStatements,
+              partiallyApplied: statementIndex > 0,
+            });
+            this.logger.error(`Migration failed for ${obj.name}: ${err.message}`);
           }
-          successful.push(obj);
-
-          // Auto-Sync to Storage
-          // Ensure the local storage export is updated immediately so the comparison UI reflects 'EQUAL'
-          try {
-             // Normalized type for storage (e.g. procedures -> PROCEDURES, tables -> TABLES)
-             const storageType = obj.type.toUpperCase();
-             const isDrop = obj.status === 'DEPRECATED' || obj.status === 'deprecated' || obj.status === 'missing_in_source';
-
-             if (isDrop) {
-                // Remove from storage to reflect drop
-                await this.storageService.deleteDDL(destEnv, dbName, storageType, obj.name, destConn.type);
-                this.logger.info(`Auto-synced (DELETE) storage for ${storageType} ${obj.name}`);
-             } else {
-                let newDdl = await destIntro.getObjectDDL(dbName, obj.type, obj.name);
-                if (newDdl) {
-                   // Normalize: Uppercase keywords so it matches what ExporterService does natively before saving
-                   newDdl = this.parser.uppercaseKeywords(newDdl);
-                   
-                   await this.storageService.saveDDL(destEnv, dbName, storageType, obj.name, newDdl, destConn.type);
-                   this.logger.info(`Auto-synced (UPSERT) storage for ${storageType} ${obj.name}`);
-                } else {
-                   this.logger.warn(`Could not fetch new DDL for ${obj.name} after migration to update storage.`);
-                }
-             }
-          } catch (syncErr: any) {
-             this.logger.warn(`Failed to auto-sync DDL to storage post-migration for ${obj.name}: ${syncErr.message}`);
-          }
-
-        } catch (err: any) {
-          failed.push({ ...obj, error: err.message });
-          this.logger.error(`Migration failed for ${obj.name}: ${err.message}`);
         }
+      } finally {
+        await destDriver.query(this.migrator.enableForeignKeyChecks());
       }
-
-      await destDriver.query(this.migrator.enableForeignKeyChecks());
 
       // Write executed SQL trace history file to the vault
       let relPath: string | undefined = undefined;
@@ -435,6 +496,78 @@ export class SchemaOrchestrator {
     } finally {
       await destDriver.disconnect();
     }
+  }
+
+  /**
+   * M4: lightweight idempotency pre-check for the most common duplicate-
+   * object failure modes, so a re-run after a partial failure can skip
+   * statements that a previous run already applied instead of erroring on
+   * "already exists" / "duplicate column" / "duplicate key name".
+   *
+   * Reuses existing introspection (listTables/getTableDDL) + ParserService —
+   * does not hand-roll new existence-check SQL. Scoped to MySQL/Postgres
+   * (where table-DDL introspection is mature); other dialects (e.g. SQLite)
+   * always return false here, meaning "not confirmed applied — execute as
+   * normal", which is the safe default.
+   *
+   * Deliberately conservative: only matches a single-clause statement
+   * (`ALTER TABLE ... ADD COLUMN x` / `ADD INDEX x` / `CREATE TABLE x`).
+   * Multi-clause ALTER TABLE statements (several ADD clauses joined by
+   * commas, as generated by MysqlMigrator.generateTableAlterSQL for
+   * multi-column diffs) are NOT parsed clause-by-clause here — some clauses
+   * could already be applied while others aren't, and guessing wrong could
+   * silently skip work that still needs to run. Those fall through and
+   * execute normally, same as before this change.
+   */
+  private async _isStatementAlreadyApplied(
+    destIntro: any,
+    dbName: string,
+    dbType: string,
+    statement: string,
+  ): Promise<boolean> {
+    const dialect = (dbType || '').toLowerCase();
+    if (dialect !== 'mysql' && dialect !== 'postgres' && dialect !== 'postgresql') return false;
+
+    const sql = (statement || '').trim();
+    // Bail out on multi-clause ALTER TABLE statements (e.g. "ADD COLUMN a\n  , ADD COLUMN b").
+    if (/\n\s*,/.test(sql)) return false;
+
+    try {
+      // CREATE TABLE <name>
+      let m = sql.match(/^CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?["`[]?([^"`\]\s(]+)/i);
+      if (m) {
+        const tables: string[] = await destIntro.listTables(dbName);
+        return tables.includes(m[1]);
+      }
+
+      // ALTER TABLE <table> ADD [UNIQUE] INDEX|KEY <name>  (checked before ADD COLUMN)
+      m = sql.match(/^ALTER\s+TABLE\s+["`[]?([^"`\]\s]+)["`\]]?\s+ADD\s+(?:UNIQUE\s+)?(?:INDEX|KEY)\s+["`[]?([^"`\]\s(]+)/i);
+      if (m) {
+        const [, tableName, indexName] = m;
+        const ddl = await destIntro.getTableDDL(dbName, tableName);
+        if (!ddl) return false;
+        const parsed = this.parser.parseTableDetailed(ddl);
+        const indexes: any[] = Array.isArray(parsed?.indexes) ? parsed.indexes : Object.values(parsed?.indexes || {});
+        return indexes.some((i: any) => (typeof i === 'string' ? i : i?.name)?.toLowerCase() === indexName.toLowerCase());
+      }
+
+      // ALTER TABLE <table> ADD [COLUMN] <name>  (not INDEX/KEY/UNIQUE/CONSTRAINT/PRIMARY/FOREIGN)
+      m = sql.match(/^ALTER\s+TABLE\s+["`[]?([^"`\]\s]+)["`\]]?\s+ADD\s+(?:COLUMN\s+)?(?!(?:INDEX|KEY|UNIQUE|CONSTRAINT|PRIMARY|FOREIGN)\b)["`[]?([^"`\]\s]+)/i);
+      if (m) {
+        const [, tableName, columnName] = m;
+        const ddl = await destIntro.getTableDDL(dbName, tableName);
+        if (!ddl) return false;
+        const parsed = this.parser.parseTableDetailed(ddl);
+        const columns: string[] = Array.isArray(parsed?.columns)
+          ? parsed.columns.map((c: any) => c.name)
+          : Object.keys(parsed?.columns || {});
+        return columns.some((c: string) => c.toLowerCase() === columnName.toLowerCase());
+      }
+    } catch (e: any) {
+      this.logger.warn(`[Migrate] Idempotency pre-check failed, proceeding with normal execution: ${e.message}`);
+    }
+
+    return false;
   }
 
   private requiresBackup(status: string): boolean {

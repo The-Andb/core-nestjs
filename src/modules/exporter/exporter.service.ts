@@ -9,6 +9,10 @@ import { ConnectionType } from '../../common/interfaces/connection.interface';
 export class ExporterService {
   private readonly logger = getLogger({ logName: 'ExporterService' });
 
+  // E3: per-envName in-process lock so concurrent exportSchema calls for the
+  // same environment are serialized instead of racing against each other.
+  private readonly exportLocks = new Map<string, Promise<any>>();
+
   constructor(
     private readonly driverFactory: DriverFactoryService,
     private readonly configService: ProjectConfigService,
@@ -16,7 +20,43 @@ export class ExporterService {
     private readonly storageService: any,
   ) { }
 
+  /**
+   * E3: Serialize concurrent exportSchema calls for the same envName.
+   * Each call for a given envName is chained after any currently in-flight
+   * call for that same envName, so two callers exporting the same
+   * environment queue up instead of racing against the same connection/
+   * storage writes. Calls for different envNames run independently.
+   */
   async exportSchema(
+    envName: string,
+    specificName?: string,
+    typeFilter?: string,
+    onProgress?: (progress: { env: string; type: string; current: number; total: number; objectName: string; state?: string }) => void
+  ) {
+    const previous = this.exportLocks.get(envName) || Promise.resolve();
+    const current = previous
+      .catch(() => {}) // don't let a prior failure poison the chain for this key
+      .then(() => this._exportSchemaInternal(envName, specificName, typeFilter, onProgress));
+
+    // Store the in-flight promise so the next caller for this envName queues
+    // behind it. The stored entry swallows rejections so a failed export
+    // doesn't poison the chain for the *next* caller; the original caller of
+    // `exportSchema` still sees the real rejection via `current` below.
+    const guarded = current.catch(() => {});
+    this.exportLocks.set(envName, guarded);
+
+    try {
+      return await current;
+    } finally {
+      // Avoid unbounded growth of the map: drop the entry once this call is
+      // the most recent one queued for this envName.
+      if (this.exportLocks.get(envName) === guarded) {
+        this.exportLocks.delete(envName);
+      }
+    }
+  }
+
+  private async _exportSchemaInternal(
     envName: string,
     specificName?: string,
     typeFilter?: string,
@@ -64,6 +104,11 @@ export class ExporterService {
         : allTypes;
       this.logger.info(`📋 [Exporter] Filter: "${typeFilter}" → normalized: "${normalizedFilter || 'ALL'}" → types: [${types.join(', ')}]`);
       const summary: Record<string, number> = {};
+      // E2: accumulate totals + per-object errors across all types so
+      // callers can tell "fully succeeded" apart from "partially failed".
+      let totalSavedCount = 0;
+      let totalErrorCount = 0;
+      const errors: { type: string; name: string; message: string }[] = [];
 
       for (const type of types) {
         const pluralType = `${type}S` as const;
@@ -138,6 +183,7 @@ export class ExporterService {
             }
           } catch (err: any) {
             errorCount++;
+            errors.push({ type: pluralType, name, message: err.message });
             this.logger.error(`[Export] Failed to export ${type} "${name}": ${err.message}`);
           }
         }
@@ -149,12 +195,23 @@ export class ExporterService {
           );
         }
 
+        totalSavedCount += savedCount;
+        totalErrorCount += errorCount;
         // Memory tracker summary
       }
 
 
       this.logger.info(`Exported schema for ${envName}: ${JSON.stringify(summary)}`);
-      return summary;
+      return {
+        ...summary,
+        savedCount: totalSavedCount,
+        errorCount: totalErrorCount,
+        errors,
+      } as Record<string, number> & {
+        savedCount: number;
+        errorCount: number;
+        errors: { type: string; name: string; message: string }[];
+      };
     } finally {
       await driver.disconnect();
     }
@@ -235,7 +292,13 @@ export class ExporterService {
     const driver = await this.driverFactory.create(connection.type, connection.config);
     try {
       await driver.connect();
-      const data = await driver.query(`SELECT * FROM ${tableName} LIMIT 10000`); // Safety limit for now
+      // E4: LIMIT is a safety cap, not a guarantee the table only has this
+      // many rows. If the result set size equals the limit, treat that as a
+      // heuristic signal that more rows may exist and were silently cut off
+      // (cheaper than an extra SELECT COUNT(*) query).
+      const rowLimit = 10000;
+      const data = await driver.query(`SELECT * FROM ${tableName} LIMIT ${rowLimit}`); // Safety limit for now
+      const truncated = data.length === rowLimit;
 
       let content = '';
       if (format === 'json') {
@@ -247,13 +310,22 @@ export class ExporterService {
       const projectBaseDir = this.storageService.getProjectBaseDir ? this.storageService.getProjectBaseDir() : process.cwd();
       const currentProject = this.configService.getCurrentProject();
       const projectName = currentProject?.name ? currentProject.name.replace(/[^a-z0-9_-]/gi, '_').toLowerCase() : 'default';
-      
+
       const finalPath = outputPath || path.join(projectBaseDir, 'projects', projectName, 'exports', `${tableName}.${format}`);
       this._ensureDir(path.dirname(finalPath));
-      fs.writeFileSync(finalPath, content);
 
+      // E1: write to a temp file first, then rename into place, so a crash
+      // mid-write never leaves a truncated file at the path callers expect
+      // to be complete (rename is atomic on the same filesystem).
+      const tmpPath = `${finalPath}.tmp`;
+      fs.writeFileSync(tmpPath, content);
+      fs.renameSync(tmpPath, finalPath);
+
+      if (truncated) {
+        this.logger.warn(`⚠️ [Exporter] Export of ${tableName} hit the ${rowLimit}-row safety limit; data may be truncated`);
+      }
       this.logger.info(`✅ [Exporter] Exported ${data.length} rows to ${finalPath}`);
-      return { path: finalPath, count: data.length };
+      return { path: finalPath, count: data.length, truncated };
     } finally {
       await driver.disconnect();
     }

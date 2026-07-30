@@ -190,6 +190,28 @@ export class ProjectConfigService {
     return this.config.isNotMigrateCondition || null;
   }
 
+  /**
+   * C3: per-DDL-fetch timeout (ms) used by ComparatorService when comparing
+   * tables/objects/triggers. Configurable via config.compareDdlTimeoutMs or
+   * the COMPARE_DDL_TIMEOUT_MS env var; defaults to 30s if unset/invalid.
+   */
+  getCompareDdlTimeoutMs(): number {
+    const configured = this.config?.compareDdlTimeoutMs ?? process.env.COMPARE_DDL_TIMEOUT_MS;
+    const parsed = Number(configured);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : 30000;
+  }
+
+  /**
+   * C4: chunk size used to batch Promise.allSettled comparisons for
+   * large schemas. Configurable via config.compareChunkSize or the
+   * COMPARE_CHUNK_SIZE env var; defaults to 10 (previous hardcoded value).
+   */
+  getCompareChunkSize(): number {
+    const configured = this.config?.compareChunkSize ?? process.env.COMPARE_CHUNK_SIZE;
+    const parsed = Number(configured);
+    return Number.isInteger(parsed) && parsed > 0 ? parsed : 10;
+  }
+
   getActiveProjectId(): string | null {
     return this.activeProjectId;
   }

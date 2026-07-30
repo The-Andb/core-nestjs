@@ -552,6 +552,168 @@ describe('ComparatorService', () => {
       const diff = await service.compareSchema(mockSrc, mockDest, 'test_db');
       expect(diff.objects).toContainEqual(expect.objectContaining({ type: 'TRIGGER', name: 'trg_old', operation: 'DROP' }));
     });
+
+    it('should record a table DDL fetch failure in diff.errors instead of only logging (C1)', async () => {
+      const mockSrc = {
+        listTables: jest.fn().mockResolvedValue(['users']),
+        getTableDDL: jest.fn().mockRejectedValue(new Error('connection reset')),
+        listViews: jest.fn().mockResolvedValue([]),
+        listProcedures: jest.fn().mockResolvedValue([]),
+        listFunctions: jest.fn().mockResolvedValue([]),
+        listEvents: jest.fn().mockResolvedValue([]),
+        listTriggers: jest.fn().mockResolvedValue([]),
+      } as any;
+
+      const mockDest = {
+        listTables: jest.fn().mockResolvedValue(['users']),
+        getTableDDL: jest.fn().mockResolvedValue('CREATE TABLE `users` (`id` int)'),
+        listViews: jest.fn().mockResolvedValue([]),
+        listProcedures: jest.fn().mockResolvedValue([]),
+        listFunctions: jest.fn().mockResolvedValue([]),
+        listEvents: jest.fn().mockResolvedValue([]),
+        listTriggers: jest.fn().mockResolvedValue([]),
+      } as any;
+
+      const diff = await service.compareSchema(mockSrc, mockDest, 'test_db');
+      expect(diff.errors).toContainEqual(expect.objectContaining({
+        scope: 'table',
+        name: 'users',
+        message: expect.stringContaining('connection reset'),
+      }));
+      // Failure must not throw / abort the whole compare.
+      expect(diff).toBeDefined();
+    });
+
+    it('should not abort the whole compare when a view/procedure/function/event DDL fetch throws (C2)', async () => {
+      const mockSrc = {
+        listTables: jest.fn().mockResolvedValue(['users']),
+        getTableDDL: jest.fn().mockResolvedValue(`CREATE TABLE \`users\` (\n  \`id\` int,\n  \`name\` varchar(255)\n)`),
+        listViews: jest.fn().mockResolvedValue(['v_broken']),
+        getViewDDL: jest.fn().mockRejectedValue(new Error('view fetch exploded')),
+        listProcedures: jest.fn().mockResolvedValue([]),
+        listFunctions: jest.fn().mockResolvedValue([]),
+        listEvents: jest.fn().mockResolvedValue([]),
+        listTriggers: jest.fn().mockResolvedValue([]),
+      } as any;
+
+      const mockDest = {
+        listTables: jest.fn().mockResolvedValue(['users']),
+        getTableDDL: jest.fn().mockResolvedValue(`CREATE TABLE \`users\` (\n  \`id\` int\n)`),
+        listViews: jest.fn().mockResolvedValue([]),
+        listProcedures: jest.fn().mockResolvedValue([]),
+        listFunctions: jest.fn().mockResolvedValue([]),
+        listEvents: jest.fn().mockResolvedValue([]),
+        listTriggers: jest.fn().mockResolvedValue([]),
+      } as any;
+
+      // Before C2 this would reject and lose the already-computed table diff.
+      const diff = await service.compareSchema(mockSrc, mockDest, 'test_db');
+      expect(diff.tables['users']).toBeDefined();
+      expect(diff.errors).toContainEqual(expect.objectContaining({
+        scope: 'view',
+        name: 'v_broken',
+        message: expect.stringContaining('view fetch exploded'),
+      }));
+    });
+
+    it('should not abort the whole compare when a trigger DDL fetch throws (C2)', async () => {
+      const mockSrc = {
+        listTables: jest.fn().mockResolvedValue([]),
+        listViews: jest.fn().mockResolvedValue([]),
+        listProcedures: jest.fn().mockResolvedValue([]),
+        listFunctions: jest.fn().mockResolvedValue([]),
+        listEvents: jest.fn().mockResolvedValue([]),
+        listTriggers: jest.fn().mockResolvedValue(['trg_broken']),
+        getTriggerDDL: jest.fn().mockRejectedValue(new Error('trigger fetch exploded')),
+      } as any;
+
+      const mockDest = {
+        listTables: jest.fn().mockResolvedValue([]),
+        listViews: jest.fn().mockResolvedValue([]),
+        listProcedures: jest.fn().mockResolvedValue([]),
+        listFunctions: jest.fn().mockResolvedValue([]),
+        listEvents: jest.fn().mockResolvedValue([]),
+        listTriggers: jest.fn().mockResolvedValue([]),
+      } as any;
+
+      const diff = await service.compareSchema(mockSrc, mockDest, 'test_db');
+      expect(diff.errors).toContainEqual(expect.objectContaining({
+        scope: 'trigger',
+        name: 'trg_broken',
+        message: expect.stringContaining('trigger fetch exploded'),
+      }));
+    });
+
+    it('should time out a hung DDL fetch instead of hanging the compare (C3)', async () => {
+      const configWithFastTimeout = {
+        ...mockConfigService,
+        getCompareDdlTimeoutMs: jest.fn().mockReturnValue(20),
+      };
+      const fastTimeoutService = new ComparatorService(parser, mockStorageService, configWithFastTimeout);
+
+      const mockSrc = {
+        listTables: jest.fn().mockResolvedValue(['users']),
+        // Never resolves — simulates a hung DB call.
+        getTableDDL: jest.fn().mockImplementation(() => new Promise(() => {})),
+        listViews: jest.fn().mockResolvedValue([]),
+        listProcedures: jest.fn().mockResolvedValue([]),
+        listFunctions: jest.fn().mockResolvedValue([]),
+        listEvents: jest.fn().mockResolvedValue([]),
+        listTriggers: jest.fn().mockResolvedValue([]),
+      } as any;
+
+      const mockDest = {
+        listTables: jest.fn().mockResolvedValue(['users']),
+        getTableDDL: jest.fn().mockResolvedValue('CREATE TABLE `users` (`id` int)'),
+        listViews: jest.fn().mockResolvedValue([]),
+        listProcedures: jest.fn().mockResolvedValue([]),
+        listFunctions: jest.fn().mockResolvedValue([]),
+        listEvents: jest.fn().mockResolvedValue([]),
+        listTriggers: jest.fn().mockResolvedValue([]),
+      } as any;
+
+      const diff = await fastTimeoutService.compareSchema(mockSrc, mockDest, 'test_db');
+      expect(diff.errors).toContainEqual(expect.objectContaining({
+        scope: 'table',
+        name: 'users',
+        message: expect.stringContaining('timed out after 20ms'),
+      }));
+    });
+
+    it('should use a configurable chunk size instead of a hardcoded value (C4)', async () => {
+      const configWithChunkSize = {
+        ...mockConfigService,
+        getCompareChunkSize: jest.fn().mockReturnValue(2),
+      };
+      const chunkedService = new ComparatorService(parser, mockStorageService, configWithChunkSize);
+
+      const tableNames = ['t1', 't2', 't3', 't4', 't5'];
+      const mockSrc = {
+        listTables: jest.fn().mockResolvedValue(tableNames),
+        getTableDDL: jest.fn().mockImplementation((_db: string, name: string) => Promise.resolve(`CREATE TABLE \`${name}\` (\`id\` int, \`extra\` int)`)),
+        listViews: jest.fn().mockResolvedValue([]),
+        listProcedures: jest.fn().mockResolvedValue([]),
+        listFunctions: jest.fn().mockResolvedValue([]),
+        listEvents: jest.fn().mockResolvedValue([]),
+        listTriggers: jest.fn().mockResolvedValue([]),
+      } as any;
+
+      const mockDest = {
+        listTables: jest.fn().mockResolvedValue(tableNames),
+        getTableDDL: jest.fn().mockImplementation((_db: string, name: string) => Promise.resolve(`CREATE TABLE \`${name}\` (\`id\` int)`)),
+        listViews: jest.fn().mockResolvedValue([]),
+        listProcedures: jest.fn().mockResolvedValue([]),
+        listFunctions: jest.fn().mockResolvedValue([]),
+        listEvents: jest.fn().mockResolvedValue([]),
+        listTriggers: jest.fn().mockResolvedValue([]),
+      } as any;
+
+      const diff = await chunkedService.compareSchema(mockSrc, mockDest, 'test_db');
+      // Behavior/default is unaffected by the config knob existing; all 5 tables still compare correctly.
+      expect(configWithChunkSize.getCompareChunkSize).toHaveBeenCalled();
+      expect(Object.keys(diff.tables).length).toBe(5);
+      expect(diff.summary.tablesChanged).toBe(5);
+    });
   });
 
   describe('compareTables - collation edge cases', () => {

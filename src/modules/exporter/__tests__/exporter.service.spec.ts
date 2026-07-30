@@ -61,6 +61,7 @@ describe('ExporterService', () => {
     (fs.existsSync as jest.Mock).mockReturnValue(true);
     (fs.mkdirSync as jest.Mock).mockReturnValue(undefined);
     (fs.writeFileSync as jest.Mock).mockReturnValue(undefined);
+    (fs.renameSync as jest.Mock).mockReturnValue(undefined);
 
     service = new ExporterService(driverFactory, configService, mockParserService as any, storageService);
   });
@@ -80,7 +81,12 @@ describe('ExporterService', () => {
       expect(storageService.saveDDL).toHaveBeenCalledWith(
         'dev', 'test_db', 'TABLES', 'users',
         expect.stringContaining('CREATE TABLE'),
-        'mysql'
+        'mysql',
+        undefined,
+        '',
+        '',
+        null,
+        null
       );
     });
 
@@ -111,6 +117,61 @@ describe('ExporterService', () => {
       expect(summary.VIEWS).toBe(1);
       expect(summary.TRIGGERS).toBe(1);
     });
+
+    it('should return savedCount, errorCount and errors alongside the type summary (E2)', async () => {
+      const summary: any = await service.exportSchema('dev');
+      expect(summary.savedCount).toBe(1);
+      expect(summary.errorCount).toBe(0);
+      expect(summary.errors).toEqual([]);
+    });
+
+    it('should surface per-object failures in errors[] instead of only logging (E2)', async () => {
+      mockIntrospection.listTables.mockResolvedValue(['users', 'broken']);
+      mockIntrospection.getTableDDL.mockImplementation((_db: string, name: string) => {
+        if (name === 'broken') return Promise.reject(new Error('boom'));
+        return Promise.resolve('CREATE TABLE `users` (`id` int);');
+      });
+
+      const summary: any = await service.exportSchema('dev');
+      expect(summary.savedCount).toBe(1);
+      expect(summary.errorCount).toBe(1);
+      expect(summary.errors).toEqual([
+        { type: 'TABLES', name: 'broken', message: 'boom' },
+      ]);
+    });
+
+    it('should serialize concurrent exportSchema calls for the same env without dropping either result (E3)', async () => {
+      let inFlight = 0;
+      let maxConcurrent = 0;
+      let resolveFirst!: () => void;
+      const firstGate = new Promise<void>((resolve) => { resolveFirst = resolve; });
+      let firstCallSeen = false;
+
+      mockIntrospection.listTables.mockImplementation(async () => {
+        inFlight++;
+        maxConcurrent = Math.max(maxConcurrent, inFlight);
+        if (!firstCallSeen) {
+          firstCallSeen = true;
+          await firstGate;
+        }
+        inFlight--;
+        return ['users'];
+      });
+
+      const first = service.exportSchema('dev');
+      const second = service.exportSchema('dev');
+
+      await Promise.resolve();
+      await Promise.resolve();
+      resolveFirst();
+
+      const [firstResult, secondResult]: any = await Promise.all([first, second]);
+      // The lock must serialize the two calls: the second call's work
+      // should never overlap with the first's gated section.
+      expect(maxConcurrent).toBe(1);
+      expect(firstResult.TABLES).toBe(1);
+      expect(secondResult.TABLES).toBe(1);
+    });
   });
 
   describe('exportTableData', () => {
@@ -124,21 +185,44 @@ describe('ExporterService', () => {
     it('should export data as JSON', async () => {
       const result = await service.exportTableData('dev', 'users', 'json', '/tmp/users.json');
       expect(result.count).toBe(2);
-      expect(fs.writeFileSync).toHaveBeenCalledWith('/tmp/users.json', expect.stringContaining('"Alice"'));
+      expect(fs.writeFileSync).toHaveBeenCalledWith('/tmp/users.json.tmp', expect.stringContaining('"Alice"'));
+      expect(fs.renameSync).toHaveBeenCalledWith('/tmp/users.json.tmp', '/tmp/users.json');
     });
 
     it('should export data as CSV', async () => {
       const result = await service.exportTableData('dev', 'users', 'csv', '/tmp/users.csv');
       expect(result.count).toBe(2);
-      expect(fs.writeFileSync).toHaveBeenCalledWith('/tmp/users.csv', expect.stringContaining('id,name,created_at'));
-      expect(fs.writeFileSync).toHaveBeenCalledWith('/tmp/users.csv', expect.stringContaining('1,"Alice"'));
+      expect(fs.writeFileSync).toHaveBeenCalledWith('/tmp/users.csv.tmp', expect.stringContaining('id,name,created_at'));
+      expect(fs.writeFileSync).toHaveBeenCalledWith('/tmp/users.csv.tmp', expect.stringContaining('1,"Alice"'));
+      expect(fs.renameSync).toHaveBeenCalledWith('/tmp/users.csv.tmp', '/tmp/users.csv');
     });
 
     it('should handle empty data', async () => {
       mockDriver.query.mockResolvedValue([]);
       const result = await service.exportTableData('dev', 'users', 'csv', '/tmp/empty.csv');
       expect(result.count).toBe(0);
-      expect(fs.writeFileSync).toHaveBeenCalledWith('/tmp/empty.csv', '');
+      expect(fs.writeFileSync).toHaveBeenCalledWith('/tmp/empty.csv.tmp', '');
+      expect(fs.renameSync).toHaveBeenCalledWith('/tmp/empty.csv.tmp', '/tmp/empty.csv');
+    });
+
+    it('should write atomically via a tmp file even when write fails (E1)', async () => {
+      (fs.writeFileSync as jest.Mock).mockImplementationOnce(() => { throw new Error('disk full'); });
+      await expect(service.exportTableData('dev', 'users', 'json', '/tmp/users.json')).rejects.toThrow('disk full');
+      // renameSync must never be called if the tmp write failed, so no
+      // half-written file is ever promoted to the final path.
+      expect(fs.renameSync).not.toHaveBeenCalled();
+    });
+
+    it('should flag truncated=true when row count hits the safety limit (E4)', async () => {
+      const rows = Array.from({ length: 10000 }, (_, i) => ({ id: i }));
+      mockDriver.query.mockResolvedValue(rows);
+      const result: any = await service.exportTableData('dev', 'users', 'json', '/tmp/users.json');
+      expect(result.truncated).toBe(true);
+    });
+
+    it('should flag truncated=false when row count is under the safety limit', async () => {
+      const result: any = await service.exportTableData('dev', 'users', 'json', '/tmp/users.json');
+      expect(result.truncated).toBe(false);
     });
   });
 });
