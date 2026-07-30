@@ -575,6 +575,24 @@ export class ComparatorService {
   }
 
   /**
+   * C3: race a promise against a timeout so a single hung DDL fetch can't
+   * stall (or hang forever) an entire compareSchema chunk. Rejects with a
+   * clear "timed out after Nms" error on timeout; otherwise resolves/rejects
+   * exactly as `promise` would.
+   */
+  private async _withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+    let timer: ReturnType<typeof setTimeout>;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`${label} timed out after ${timeoutMs}ms`)), timeoutMs);
+    });
+    try {
+      return await Promise.race([promise, timeout]);
+    } finally {
+      clearTimeout(timer!);
+    }
+  }
+
+  /**
    * Compare full schema between source and destination
    */
   async compareSchema(
@@ -594,7 +612,12 @@ export class ComparatorService {
         tablesChanged: 0,
         objectsChanged: 0,
       },
+      errors: [],
     };
+
+    const ddlTimeoutMs = this.configService?.getCompareDdlTimeoutMs
+      ? this.configService.getCompareDdlTimeoutMs()
+      : 30000;
 
     // 1. Compare Tables
     const srcTables = await src.listTables(srcDbName);
@@ -604,7 +627,11 @@ export class ComparatorService {
     const chunkArray = <T>(arr: T[], size: number): T[][] =>
       arr.length > 0 ? [arr.slice(0, size), ...chunkArray(arr.slice(size), size)] : [];
 
-    const tableChunks = chunkArray(srcTables, 10);
+    // C4: chunk size is configurable (default unchanged at 10).
+    const chunkSize = this.configService?.getCompareChunkSize
+      ? this.configService.getCompareChunkSize()
+      : 10;
+    const tableChunks = chunkArray(srcTables, chunkSize);
     if (srcTables.length > 1000) {
       this.logger.warn(`Comparing ${srcTables.length} tables in parallel chunks. Ensure DB connection pool can handle concurrent queries.`);
     }
@@ -612,8 +639,8 @@ export class ComparatorService {
     for (const chunk of tableChunks) {
       await Promise.allSettled(chunk.map(async (tableName) => {
         try {
-          let srcDDL = await src.getTableDDL(srcDbName, tableName);
-          let destDDL = await dest.getTableDDL(targetDbName, tableName);
+          let srcDDL = await this._withTimeout(src.getTableDDL(srcDbName, tableName), ddlTimeoutMs, `getTableDDL(${tableName}) [source]`);
+          let destDDL = await this._withTimeout(dest.getTableDDL(targetDbName, tableName), ddlTimeoutMs, `getTableDDL(${tableName}) [dest]`);
 
           srcDDL = this._applyNormalization(srcDDL, destEnv);
           destDDL = this._applyNormalization(destDDL, destEnv);
@@ -624,8 +651,12 @@ export class ComparatorService {
             diff.summary.tablesChanged++;
             diff.summary.totalChanges += tableDiff.operations.length;
           }
-        } catch (e) {
+        } catch (e: any) {
           this.logger.error(`Error comparing table ${tableName}:`, e);
+          // C1: surface the failure on the diff itself, not just the log,
+          // so callers can tell a fully-succeeded compare from one that
+          // silently skipped some tables.
+          diff.errors!.push({ scope: 'table', name: tableName, message: e?.message || String(e) });
         }
       }));
     }
@@ -646,46 +677,83 @@ export class ComparatorService {
       'EVENT',
     ];
 
+    // C2: a single failed DDL fetch/comparison here must not abort the
+    // whole compareSchema call (and discard the table diffs already
+    // computed above) — record it in diff.errors and move on instead.
+    const genericScope = (type: 'VIEW' | 'PROCEDURE' | 'FUNCTION' | 'EVENT'):
+      'view' | 'procedure' | 'function' | 'event' => type.toLowerCase() as any;
+
     for (const type of types) {
-      const srcList = await this._listObjects(src, type, srcDbName);
-      const destList = await this._listObjects(dest, type, targetDbName);
+      let srcList: string[] = [];
+      let destList: string[] = [];
+      try {
+        srcList = await this._listObjects(src, type, srcDbName);
+        destList = await this._listObjects(dest, type, targetDbName);
+      } catch (e: any) {
+        this.logger.error(`Error listing ${type}s:`, e);
+        diff.errors!.push({ scope: genericScope(type), name: `<list ${type}s>`, message: e?.message || String(e) });
+        continue;
+      }
 
       const allNames = new Set([...srcList, ...destList]);
 
       for (const name of allNames) {
-        let srcDDL = srcList.includes(name) ? await this._getDDL(src, type, srcDbName, name) : '';
-        let destDDL = destList.includes(name) ? await this._getDDL(dest, type, targetDbName, name) : '';
+        try {
+          let srcDDL = srcList.includes(name)
+            ? await this._withTimeout(this._getDDL(src, type, srcDbName, name), ddlTimeoutMs, `get${type}DDL(${name}) [source]`)
+            : '';
+          let destDDL = destList.includes(name)
+            ? await this._withTimeout(this._getDDL(dest, type, targetDbName, name), ddlTimeoutMs, `get${type}DDL(${name}) [dest]`)
+            : '';
 
-        srcDDL = this._applyNormalization(srcDDL, destEnv);
-        destDDL = this._applyNormalization(destDDL, destEnv);
+          srcDDL = this._applyNormalization(srcDDL, destEnv);
+          destDDL = this._applyNormalization(destDDL, destEnv);
 
-        const objDiff = this.compareGenericDDL(type, name, srcDDL, destDDL);
-        if (objDiff) {
-          diff.objects.push(objDiff);
-          diff.summary.objectsChanged++;
-          diff.summary.totalChanges++;
+          const objDiff = this.compareGenericDDL(type, name, srcDDL, destDDL);
+          if (objDiff) {
+            diff.objects.push(objDiff);
+            diff.summary.objectsChanged++;
+            diff.summary.totalChanges++;
+          }
+        } catch (e: any) {
+          this.logger.error(`Error comparing ${type} ${name}:`, e);
+          diff.errors!.push({ scope: genericScope(type), name, message: e?.message || String(e) });
         }
       }
     }
 
     // 3. Compare Triggers
-    const srcTriggers = await src.listTriggers(srcDbName);
-    const destTriggers = await dest.listTriggers(targetDbName);
-    const allTriggers = new Set([...srcTriggers, ...destTriggers]);
+    try {
+      const srcTriggers = await src.listTriggers(srcDbName);
+      const destTriggers = await dest.listTriggers(targetDbName);
+      const allTriggers = new Set([...srcTriggers, ...destTriggers]);
 
-    for (const name of allTriggers) {
-      let srcDDL = srcTriggers.includes(name) ? await src.getTriggerDDL(srcDbName, name) : '';
-      let destDDL = destTriggers.includes(name) ? await dest.getTriggerDDL(targetDbName, name) : '';
+      for (const name of allTriggers) {
+        try {
+          let srcDDL = srcTriggers.includes(name)
+            ? await this._withTimeout(src.getTriggerDDL(srcDbName, name), ddlTimeoutMs, `getTriggerDDL(${name}) [source]`)
+            : '';
+          let destDDL = destTriggers.includes(name)
+            ? await this._withTimeout(dest.getTriggerDDL(targetDbName, name), ddlTimeoutMs, `getTriggerDDL(${name}) [dest]`)
+            : '';
 
-      srcDDL = this._applyNormalization(srcDDL, destEnv);
-      destDDL = this._applyNormalization(destDDL, destEnv);
+          srcDDL = this._applyNormalization(srcDDL, destEnv);
+          destDDL = this._applyNormalization(destDDL, destEnv);
 
-      const objDiff = this.compareTriggers(name, srcDDL, destDDL);
-      if (objDiff) {
-        diff.objects.push(objDiff);
-        diff.summary.objectsChanged++;
-        diff.summary.totalChanges++;
+          const objDiff = this.compareTriggers(name, srcDDL, destDDL);
+          if (objDiff) {
+            diff.objects.push(objDiff);
+            diff.summary.objectsChanged++;
+            diff.summary.totalChanges++;
+          }
+        } catch (e: any) {
+          this.logger.error(`Error comparing trigger ${name}:`, e);
+          diff.errors!.push({ scope: 'trigger', name, message: e?.message || String(e) });
+        }
       }
+    } catch (e: any) {
+      this.logger.error(`Error listing triggers:`, e);
+      diff.errors!.push({ scope: 'trigger', name: '<list triggers>', message: e?.message || String(e) });
     }
 
     return diff;

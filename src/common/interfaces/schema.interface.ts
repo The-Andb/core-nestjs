@@ -164,6 +164,16 @@ export interface ISchemaDiff {
     tablesChanged: number;
     objectsChanged: number;
   };
+  // Per-item comparison failures (DDL fetch errors, timeouts, etc.) that were
+  // caught and skipped rather than allowed to abort the whole compareSchema
+  // call. Empty/absent when the comparison completed without any per-item
+  // errors. Optional so existing ISchemaDiff literals (e.g. in tests/mocks)
+  // built before this field existed still type-check.
+  errors?: {
+    scope: 'table' | 'view' | 'procedure' | 'function' | 'event' | 'trigger';
+    name: string;
+    message: string;
+  }[];
 }
 
 // Semantic Diffing (Phase 2)
