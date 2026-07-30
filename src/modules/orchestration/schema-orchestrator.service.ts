@@ -4,10 +4,12 @@ import { GitOrchestrator } from './git-orchestrator.service';
 import { STORAGE_ENVIRONMENTS_DIR } from '../storage/strategy/base-storage.strategy';
 import { ISafetyReport, SafetyLevel } from '../../common/interfaces/schema.interface';
 import { ConnectionUtil } from '../../common/utils/connection.util';
+import { ImpactAnalysisService } from '../safety/impact-analysis.service';
 
 export class SchemaOrchestrator {
   private readonly logger = getLogger({ logName: 'SchemaOrchestrator' });
   private activeQuerySessions = new Map<string, any>();
+  private readonly impactAnalysis = new ImpactAnalysisService();
 
   constructor(
     private readonly configService: ProjectConfigService,
@@ -183,10 +185,26 @@ export class SchemaOrchestrator {
 
     const itemDiff = diffResults.find((r: any) => r.name === name);
     if (itemDiff && itemDiff.alterStatements && itemDiff.alterStatements.length > 0) {
-       return { success: true, data: { sql: itemDiff.alterStatements.join('\n') } };
+       let safetyReport: (ISafetyReport & { impact: any }) | null = null;
+       try {
+         safetyReport = await this.impactAnalysis.analyze(itemDiff.alterStatements, destDialect);
+       } catch (err: any) {
+         // Never let a safety-analysis failure block SQL preview generation --
+         // the UI must treat a missing report as "unknown risk", not "safe".
+         this.logger.warn(`Safety analysis failed for ${name}: ${err.message}`);
+       }
+       return {
+         success: true,
+         data: {
+           sql: itemDiff.alterStatements.join('\n'),
+           safetyLevel: safetyReport?.level ?? null,
+           safetySummary: safetyReport?.summary ?? null,
+           hasDestructive: safetyReport?.hasDestructive ?? null,
+         },
+       };
     }
-    
-    return { success: true, data: { sql: '-- No changes detected' } };
+
+    return { success: true, data: { sql: '-- No changes detected', safetyLevel: SafetyLevel.SAFE, safetySummary: null, hasDestructive: false } };
   }
 
   async migrateSchema(payload: any) {
